@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
-import { api, chf, customerName, fmtDate, invoiceKind } from '../api'
+import { useNavigate, useSearchParams } from 'react-router-dom'
+import { api, chf, customerName, fmtDate, invoiceKind, invoiceStatus } from '../api'
 
 const lastMonth = () => { const d = new Date(); d.setDate(0); return d.toISOString().slice(0, 7) }
 
 export default function Invoices() {
   const [rows, setRows] = useState<any[]>([])
-  const [mode, setMode] = useState<'' | 'collective' | 'monthly'>('')
+  const [params] = useSearchParams()
+  const [mode, setMode] = useState<'' | 'collective' | 'monthly'>((params.get('neu') as any) ?? '')
+  useEffect(() => { setMode((params.get('neu') as any) ?? '') }, [params])
   const [customers, setCustomers] = useState<any[]>([])
   const [customerId, setCustomerId] = useState<number | null>(null)
   const [open, setOpen] = useState<any[]>([])
@@ -16,7 +18,7 @@ export default function Invoices() {
   const [msg, setMsg] = useState('')
   const nav = useNavigate()
   const load = () => api('/invoices').then(setRows)
-  useEffect(() => { load(); api('/customers').then(setCustomers) }, [])
+  useEffect(() => { load(); api('/customers?kind=customer,prospect').then(setCustomers) }, [])
 
   useEffect(() => {
     if (mode !== 'collective' || !customerId) return
@@ -35,11 +37,12 @@ export default function Invoices() {
 
   return (
     <>
-      <h1>Rechnungen</h1>
-      <div className="toolbar">
+      <div className="listhead">
+        <h1>Rechnungsausgangsbuch</h1>
         <button onClick={() => { setMode('collective'); setCustomerId(null) }}>Sammelrechnung</button>
         <button onClick={() => { setMode('monthly'); setCustomerId(null) }}>Monatsabrechnung</button>
-        <span className="muted">Einzelrechnungen erstellst du direkt im Auftrag.</span>
+        <span className="spacer" />
+        <span className="muted">Einzelrechnungen: im Auftrag „Auftrag abrechnen“.</span>
       </div>
 
       {mode && (
@@ -98,7 +101,7 @@ export default function Invoices() {
             <tr key={r.id} className="click" onClick={() => nav(`/rechnungen/${r.id}`)}>
               <td>{r.number}</td><td>{invoiceKind[r.kind]}</td><td>{r.customer_name}</td><td>{r.order_numbers?.join(', ')}</td>
               <td>{fmtDate(r.invoice_date)}</td><td className="num">{chf(r.total_gross)}</td>
-              <td>{{ draft: 'Entwurf', issued: 'Offen', paid: 'Bezahlt', cancelled: 'Storniert' }[r.status as string]}</td>
+              <td>{invoiceStatus[r.status]}</td>
             </tr>
           ))}
         </tbody>

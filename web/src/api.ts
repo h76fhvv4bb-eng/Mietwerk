@@ -29,3 +29,20 @@ export const orderStatus: Record<string, string> = {
 export const invoiceKind: Record<string, string> = {
   single: 'Einzelrechnung', collective: 'Sammelrechnung', monthly: 'Monatsabrechnung', credit_note: 'Gutschrift',
 }
+
+export const addressKind: Record<string, string> = {
+  customer: 'Kunde', prospect: 'Interessent', supplier: 'Lieferant', location: 'Location',
+}
+export const deviceStatus: Record<string, string> = {
+  available: 'Im Lager', out: 'Ausgegeben', repair: 'Werkstatt', lost: 'Verloren', retired: 'Ausgesondert',
+}
+export const packingStatus: Record<string, string> = {
+  open: 'Offen', packed: 'Gepackt', out: 'Ausgebucht', returned: 'Zurück', cancelled: 'Storniert',
+}
+export const invoiceStatus: Record<string, string> = { draft: 'Entwurf', issued: 'Offen', paid: 'Bezahlt', cancelled: 'Storniert' }
+/** ISO -> Wert für datetime-local */
+export const toLocalInput = (iso?: string | null) => {
+  if (!iso) return ''
+  const d = new Date(iso); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16)
+}
+export const fromLocalInput = (v?: string | null) => (v ? new Date(v).toISOString() : null)

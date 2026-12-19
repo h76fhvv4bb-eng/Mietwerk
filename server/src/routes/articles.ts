@@ -1,19 +1,31 @@
 import type { FastifyInstance } from "fastify";
 import QRCode from "qrcode";
 import { z } from "zod";
-import { pool, nextNumber } from "../db/pool.js";
+import { pool, nextNumber, tx } from "../db/pool.js";
 
 const Article = z.object({
   name: z.string().min(1),
+  short_name: z.string().nullish(),
   category_id: z.number().int().nullish(),
   kind: z.enum(["rental", "sale", "service"]).default("rental"),
   tracking: z.enum(["serial", "bulk"]).default("serial"),
   bulk_quantity: z.number().int().min(0).default(0),
   day_price: z.number().int().min(0).default(0),
+  weekend_price: z.number().int().nullish(),
   sale_price: z.number().int().min(0).default(0),
+  purchase_price: z.number().int().nullish(),
   vat_rate_bp: z.number().int().default(810),
+  not_discountable: z.boolean().default(false),
   replacement_value: z.number().int().nullish(),
   weight_g: z.number().int().nullish(),
+  dimensions: z.string().nullish(),
+  power_w: z.number().int().nullish(),
+  setup_minutes: z.number().int().nullish(),
+  ean: z.string().nullish(),
+  manufacturer: z.string().nullish(),
+  storage_place: z.string().nullish(),
+  min_stock: z.number().int().nullish(),
+  check_interval_months: z.number().int().nullish(),
   description: z.string().nullish(),
   active: z.boolean().default(true),
 });
@@ -23,62 +35,103 @@ const Device = z.object({
   serial_number: z.string().nullish(),
   inventory_no: z.string().nullish(),
   status: z.enum(["available", "out", "repair", "lost", "retired"]).default("available"),
+  location: z.string().nullish(),
   purchase_date: z.string().nullish(),
+  purchase_price: z.number().int().nullish(),
+  last_check: z.string().nullish(),
+  next_check: z.string().nullish(),
   notes: z.string().nullish(),
 });
+const deviceCols = Object.keys(Device.shape);
 
-/** Inhalt eines QR-Codes: kurze, eindeutige URL-Form, die die App beim Scannen auflöst. */
+const Component = z.object({
+  component_id: z.number().int(),
+  quantity: z.number().int().min(1).default(1),
+  kind: z.enum(["fixed", "optional", "alternative"]).default("fixed"),
+});
+
+const val = (d: object, keys: string[]) => keys.map((k) => (d as Record<string, unknown>)[k] ?? null);
+const setList = (keys: string[]) => keys.map((k, i) => `${k}=$${i + 2}`).join(",");
+const params = (keys: string[], offset = 2) => keys.map((_, i) => `$${i + offset}`).join(",");
+const idOf = (req: { params: unknown }) => Number((req.params as { id: string }).id);
+
+/** Inhalt eines QR-Codes: kurze, eindeutige Form, die die App beim Scannen auflöst. */
 const qrPayload = (type: "a" | "d", token: string) => `MW:${type}:${token}`;
 
 export async function articleRoutes(app: FastifyInstance) {
   app.get("/api/articles", async (req) => {
-    const q = (req.query as { q?: string }).q ?? "";
-    const { rows } = await pool.query(
+    const { q = "", category_id } = req.query as { q?: string; category_id?: string };
+    return (await pool.query(
       `SELECT a.*, c.name AS category,
               (SELECT count(*) FROM devices d WHERE d.article_id=a.id AND d.status NOT IN ('retired','lost'))::int AS device_count
        FROM articles a LEFT JOIN categories c ON c.id=a.category_id
-       WHERE $1 = '' OR a.number ILIKE '%'||$1||'%' OR a.name ILIKE '%'||$1||'%'
-       ORDER BY a.name LIMIT 500`, [q]);
-    return rows;
+       WHERE ($1 = '' OR a.number ILIKE '%'||$1||'%' OR a.name ILIKE '%'||$1||'%' OR a.ean = $1)
+         AND ($2::int IS NULL OR a.category_id = $2)
+       ORDER BY a.name LIMIT 1000`, [q, category_id ? Number(category_id) : null])).rows;
   });
 
   app.get("/api/articles/:id", async (req, reply) => {
-    const id = Number((req.params as { id: string }).id);
+    const id = idOf(req);
     const a = (await pool.query(`SELECT * FROM articles WHERE id=$1`, [id])).rows[0];
     if (!a) return reply.code(404).send({ error: "Artikel nicht gefunden" });
     a.devices = (await pool.query(`SELECT * FROM devices WHERE article_id=$1 ORDER BY inventory_no`, [id])).rows;
+    a.components = (await pool.query(
+      `SELECT ac.*, a.number, a.name FROM article_components ac JOIN articles a ON a.id=ac.component_id
+       WHERE ac.article_id=$1 ORDER BY ac.kind, a.name`, [id])).rows;
+    // Artikelhistorie: Aufträge mit diesem Artikel
+    a.history = (await pool.query(
+      `SELECT o.id, o.number, o.status, o.title, o.start_at, o.end_at, sum(oi.quantity)::int AS quantity,
+              coalesce(c.company, c.last_name) AS customer_name
+       FROM order_items oi JOIN orders o ON o.id=oi.order_id JOIN customers c ON c.id=o.customer_id
+       WHERE oi.article_id=$1 GROUP BY o.id, c.company, c.last_name ORDER BY o.start_at DESC LIMIT 100`, [id])).rows;
     return a;
   });
 
   app.post("/api/articles", async (req) => {
     const d = Article.parse(req.body);
     const number = await nextNumber(pool, "article");
-    const { rows } = await pool.query(
-      `INSERT INTO articles (number, ${cols.join(",")}) VALUES ($1, ${cols.map((_, i) => `$${i + 2}`).join(",")}) RETURNING *`,
-      [number, ...cols.map((k) => (d as Record<string, unknown>)[k] ?? null)]);
-    return rows[0];
+    return (await pool.query(
+      `INSERT INTO articles (number, ${cols.join(",")}) VALUES ($1, ${params(cols)}) RETURNING *`,
+      [number, ...val(d, cols)])).rows[0];
   });
 
   app.put("/api/articles/:id", async (req) => {
-    const id = Number((req.params as { id: string }).id);
     const d = Article.parse(req.body);
-    const { rows } = await pool.query(
-      `UPDATE articles SET ${cols.map((k, i) => `${k}=$${i + 2}`).join(",")} WHERE id=$1 RETURNING *`,
-      [id, ...cols.map((k) => (d as Record<string, unknown>)[k] ?? null)]);
-    return rows[0];
+    return (await pool.query(`UPDATE articles SET ${setList(cols)} WHERE id=$1 RETURNING *`, [idOf(req), ...val(d, cols)])).rows[0];
   });
 
+  // Einzelgeräte
   app.post("/api/articles/:id/devices", async (req) => {
-    const articleId = Number((req.params as { id: string }).id);
     const d = Device.parse(req.body);
-    const { rows } = await pool.query(
-      `INSERT INTO devices (article_id, serial_number, inventory_no, status, purchase_date, notes)
-       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
-      [articleId, d.serial_number ?? null, d.inventory_no ?? null, d.status, d.purchase_date ?? null, d.notes ?? null]);
-    return rows[0];
+    return (await pool.query(
+      `INSERT INTO devices (article_id, ${deviceCols.join(",")}) VALUES ($1, ${params(deviceCols)}) RETURNING *`,
+      [idOf(req), ...val(d, deviceCols)])).rows[0];
+  });
+  app.put("/api/devices/:id", async (req) => {
+    const d = Device.parse(req.body);
+    return (await pool.query(`UPDATE devices SET ${setList(deviceCols)} WHERE id=$1 RETURNING *`, [idOf(req), ...val(d, deviceCols)])).rows[0];
   });
 
-  // QR-Code als SVG (für Etiketten) – Artikel oder Einzelgerät
+  // Materialliste (festes Zubehör, optionale Artikel, Alternativen) komplett ersetzen
+  app.put("/api/articles/:id/components", async (req) => {
+    const articleId = idOf(req);
+    const list = z.array(Component).parse(req.body);
+    return tx(async (c) => {
+      await c.query(`DELETE FROM article_components WHERE article_id=$1`, [articleId]);
+      for (const k of list)
+        await c.query(`INSERT INTO article_components VALUES ($1,$2,$3,$4)`, [articleId, k.component_id, k.quantity, k.kind]);
+      return { ok: true };
+    });
+  });
+
+  // Warengruppen
+  app.get("/api/categories", async () => (await pool.query(`SELECT * FROM categories ORDER BY name`)).rows);
+  app.post("/api/categories", async (req) => {
+    const d = z.object({ name: z.string().min(1), parent_id: z.number().int().nullish() }).parse(req.body);
+    return (await pool.query(`INSERT INTO categories (name, parent_id) VALUES ($1,$2) RETURNING *`, [d.name, d.parent_id ?? null])).rows[0];
+  });
+
+  // QR-Code als SVG (für Etiketten): Artikel oder Einzelgerät
   app.get("/api/qr/:type/:id.svg", async (req, reply) => {
     const { type, id } = req.params as { type: string; id: string };
     const table = type === "device" ? "devices" : type === "article" ? "articles" : null;

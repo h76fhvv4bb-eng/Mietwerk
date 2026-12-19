@@ -50,3 +50,44 @@ button:disabled { opacity: .5; cursor: default; }
   .shell { grid-template-columns: 1fr; } .sidebar { padding: 10px; } .sidebar nav { flex-direction: row; overflow-x: auto; }
   .brand { display: none; } .content { padding: 14px; }
 }
+
+/* Epirent-ähnlicher Aufbau: Menüleiste, Navigator, Masken mit Registerkarten */
+.app { min-height: 100vh; display: flex; flex-direction: column; }
+.menubar { display: flex; align-items: center; gap: 2px; background: #15201c; color: #e6ece8; padding: 0 10px; height: 38px; position: sticky; top: 0; z-index: 20; }
+.menubar .brand { font-weight: 700; color: #fff; margin: 0 16px 0 4px; font-size: 16px; }
+.menu { position: relative; }
+.menutitle { background: none; border: none; color: inherit; padding: 9px 12px; border-radius: 0; }
+.menutitle:hover, .menutitle.open { background: #2a3d35; }
+.dropdown { position: absolute; top: 100%; left: 0; background: #fff; color: var(--ink); min-width: 230px; border: 1px solid var(--line); box-shadow: 0 8px 24px rgba(0,0,0,.15); padding: 4px 0; border-radius: 0 0 6px 6px; }
+.dropdown a { display: block; padding: 7px 14px; color: inherit; text-decoration: none; }
+.dropdown a:hover { background: #e8f2ee; }
+.dropdown hr { border: none; border-top: 1px solid var(--line); margin: 4px 0; }
+.app .shell { grid-template-columns: 170px 1fr; flex: 1; min-height: 0; }
+.navigator { background: #e9ede8; border-right: 1px solid var(--line); padding: 12px 8px; display: flex; flex-direction: column; gap: 1px; }
+.navtitle { font-size: 11px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); margin: 0 8px 8px; }
+.navigator a { color: inherit; text-decoration: none; padding: 7px 10px; border-radius: 5px; }
+.navigator a:hover { background: #dde4dc; } .navigator a.active { background: var(--accent); color: #fff; }
+.mask { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; margin-bottom: 12px; }
+.tabbar { display: flex; gap: 0; border-bottom: 1px solid var(--line); background: #f3f5f2; border-radius: 8px 8px 0 0; padding: 0 6px; overflow-x: auto; }
+.tab { border: none; background: none; border-bottom: 2px solid transparent; border-radius: 0; padding: 10px 14px; color: var(--muted); white-space: nowrap; }
+.tab.active { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600; }
+.tabbody { padding: 16px; }
+.maskhead { display: flex; align-items: baseline; gap: 12px; margin-bottom: 12px; }
+.maskhead h1 { margin: 0; } .maskhead .spacer { flex: 1; }
+.maskfooter { display: flex; gap: 8px; align-items: center; padding: 10px 0; flex-wrap: wrap; }
+.maskfooter .spacer { flex: 1; }
+.field.wide { grid-column: 1 / -1; }
+label.check { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.listhead { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
+.listhead h1 { margin: 0 12px 0 0; } .listhead .spacer { flex: 1; }
+.split { display: grid; grid-template-columns: 200px 1fr; gap: 12px; }
+.tree { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px; align-self: start; }
+.tree a { display: block; padding: 4px 6px; border-radius: 4px; color: inherit; text-decoration: none; cursor: pointer; }
+.tree a.active { background: #dcefe8; font-weight: 600; }
+tr.sub td { color: var(--muted); font-size: 13px; } tr.sub td:first-child { padding-left: 26px; }
+.sum { display: flex; gap: 20px; justify-content: flex-end; padding: 8px 4px; font-variant-numeric: tabular-nums; }
+.kpi { display: flex; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
+.kpi div { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; min-width: 140px; }
+.kpi b { display: block; font-size: 18px; }
+@media print { .menubar, .navigator, .maskfooter, .tabbar { display: none !important; } .app .shell { display: block; } }
+@media (max-width: 760px) { .app .shell { grid-template-columns: 1fr; } .navigator { flex-direction: row; overflow-x: auto; padding: 6px; } .navtitle { display: none; } .split { grid-template-columns: 1fr; } }

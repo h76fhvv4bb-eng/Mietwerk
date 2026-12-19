@@ -9,7 +9,8 @@
     "build": "tsc",
     "migrate": "tsx src/db/migrate.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test src/*.test.ts"
+    "test": "node --import tsx --test src/*.test.ts",
+    "demo-daten": "node ../scripts/demo-daten.mjs"
   },
   "keywords": [],
   "author": "",

@@ -10,6 +10,8 @@ import { customerRoutes } from "./routes/customers.js";
 import { articleRoutes } from "./routes/articles.js";
 import { orderRoutes } from "./routes/orders.js";
 import { invoiceRoutes } from "./routes/invoices.js";
+import { packingRoutes } from "./routes/packing.js";
+import { statsRoutes } from "./routes/stats.js";
 
 const app = Fastify({ logger: true });
 await app.register(cors);
@@ -26,6 +28,8 @@ await app.register(customerRoutes);
 await app.register(articleRoutes);
 await app.register(orderRoutes);
 await app.register(invoiceRoutes);
+await app.register(packingRoutes);
+await app.register(statsRoutes);
 
 // Gebaute Web-Oberfläche ausliefern
 const webDist = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../web/dist");

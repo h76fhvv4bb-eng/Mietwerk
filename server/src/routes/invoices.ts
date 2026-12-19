@@ -41,15 +41,15 @@ async function createInvoice(
   let pos = 1;
   for (const o of orders) {
     await c.query(`INSERT INTO invoice_orders VALUES ($1,$2)`, [inv.id, o.id]);
-    const items = (await c.query(`SELECT * FROM order_items WHERE order_id=$1 ORDER BY position`, [o.id])).rows;
+    const items = (await c.query(`SELECT * FROM order_items WHERE order_id=$1 AND NOT is_component ORDER BY position`, [o.id])).rows;
     for (const it of items) {
       // Auftragsrabatt wird in den Positionsrabatt eingerechnet
       const discount = 10000 - Math.round(((10000 - it.discount_bp) * (10000 - o.discount_bp)) / 10000);
       const line = { ...it, discount_bp: discount };
       await c.query(
-        `INSERT INTO invoice_items (invoice_id, order_id, position, text, quantity, unit_price, billed_days_milli, discount_bp, vat_rate_bp, line_net)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-        [inv.id, o.id, pos++, it.text, it.quantity, it.unit_price, it.billed_days_milli, discount, it.vat_rate_bp, lineNet(line)]);
+        `INSERT INTO invoice_items (invoice_id, order_id, position, text, quantity, unit_price, billed_days_milli, discount_bp, vat_rate_bp, line_net, article_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+        [inv.id, o.id, pos++, it.text, it.quantity, it.unit_price, it.billed_days_milli, discount, it.vat_rate_bp, lineNet(line), it.article_id]);
       all.push(line);
     }
     await c.query(`UPDATE orders SET status='invoiced' WHERE id=$1`, [o.id]);
@@ -74,6 +74,60 @@ export async function invoiceRoutes(app: FastifyInstance) {
     inv.items = (await pool.query(`SELECT ii.*, o.number AS order_number, o.title AS order_title FROM invoice_items ii LEFT JOIN orders o ON o.id=ii.order_id WHERE ii.invoice_id=$1 ORDER BY ii.position`, [id])).rows;
     return inv;
   });
+
+  // Rechnung ausstellen (Entwurf -> offen), Adresse ist bereits eingefroren
+  app.post("/api/invoices/:id/issue", async (req) => {
+    const id = Number((req.params as { id: string }).id);
+    return (await pool.query(`UPDATE invoices SET status='issued' WHERE id=$1 AND status='draft' RETURNING *`, [id])).rows[0]
+      ?? Promise.reject(Object.assign(new Error("Nur Entwürfe können ausgestellt werden"), { statusCode: 409 }));
+  });
+
+  // Zahlungseingang verbuchen
+  app.post("/api/invoices/:id/payments", async (req) => {
+    const id = Number((req.params as { id: string }).id);
+    const d = z.object({ amount: z.number().int().min(1), paid_on: z.string(), note: z.string().nullish() }).parse(req.body);
+    return tx(async (c) => {
+      await c.query(`INSERT INTO payments (invoice_id, amount, paid_on, note) VALUES ($1,$2,$3,$4)`, [id, d.amount, d.paid_on, d.note ?? null]);
+      return (await c.query(
+        `UPDATE invoices SET status = CASE WHEN (SELECT sum(amount) FROM payments WHERE invoice_id=$1) >= total_gross THEN 'paid' ELSE status END
+         WHERE id=$1 RETURNING *`, [id])).rows[0];
+    });
+  });
+
+  // Storno-Gutschrift: Rechnung vollständig gutschreiben, Aufträge wieder abrechenbar machen
+  app.post("/api/invoices/:id/credit-note", async (req) => {
+    const id = Number((req.params as { id: string }).id);
+    return tx(async (c) => {
+      const inv = (await c.query(`SELECT * FROM invoices WHERE id=$1 FOR UPDATE`, [id])).rows[0];
+      if (!inv) throw Object.assign(new Error("Rechnung nicht gefunden"), { statusCode: 404 });
+      if (inv.kind === "credit_note" || inv.status === "cancelled")
+        throw Object.assign(new Error("Diese Rechnung kann nicht storniert werden"), { statusCode: 409 });
+      const number = await nextNumber(c, "invoice");
+      const cn = (await c.query(
+        `INSERT INTO invoices (number, kind, status, customer_id, billing_address_id, address_snapshot, period_from, period_to,
+                               due_date, credited_invoice_id, total_net, total_vat, total_gross)
+         SELECT $2, 'credit_note', 'issued', customer_id, billing_address_id, address_snapshot, period_from, period_to,
+                current_date, id, total_net, total_vat, total_gross FROM invoices WHERE id=$1 RETURNING *`, [id, number])).rows[0];
+      await c.query(
+        `INSERT INTO invoice_items (invoice_id, order_id, position, text, quantity, unit_price, billed_days_milli, discount_bp, vat_rate_bp, line_net, article_id)
+         SELECT $2, order_id, position, text, quantity, unit_price, billed_days_milli, discount_bp, vat_rate_bp, line_net, article_id
+         FROM invoice_items WHERE invoice_id=$1`, [id, cn.id]);
+      await c.query(`INSERT INTO invoice_orders SELECT $2, order_id FROM invoice_orders WHERE invoice_id=$1`, [id, cn.id]);
+      await c.query(`UPDATE invoices SET status='cancelled' WHERE id=$1`, [id]);
+      await c.query(
+        `UPDATE orders SET status='returned' WHERE status='invoiced' AND id IN (SELECT order_id FROM invoice_orders WHERE invoice_id=$1)`, [id]);
+      return cn;
+    });
+  });
+
+  // Mahn- und OP-Liste: ausgestellte, nicht voll bezahlte Rechnungen
+  app.get("/api/invoices/open-items", async () =>
+    (await pool.query(
+      `SELECT i.id, i.number, i.kind, i.invoice_date, i.due_date, i.total_gross, coalesce(c.company, c.last_name) AS customer_name,
+              coalesce((SELECT sum(amount) FROM payments p WHERE p.invoice_id=i.id),0)::int AS paid,
+              greatest(current_date - i.due_date, 0) AS days_overdue
+       FROM invoices i JOIN customers c ON c.id=i.customer_id
+       WHERE i.status='issued' AND i.kind <> 'credit_note' ORDER BY i.due_date`)).rows);
 
   // Einzelrechnung aus einem Auftrag
   app.post("/api/invoices/from-order/:orderId", async (req) => {
