@@ -64,6 +64,38 @@ const headValues = (d: OrderInput) => headCols.map((k) => {
 
 const sessionOf = (req: FastifyRequest) => req.session!;
 
+const statusText: Record<string, string> = {
+  quote: "Angebot", confirmed: "Auftrag", out: "ausgegeben", returned: "zurück", invoiced: "verrechnet", cancelled: "storniert",
+};
+
+/** Eintrag im Vorgangslogbuch */
+export async function logOrder(c: PoolClient | typeof pool, orderId: number, userId: number | null | undefined, action: string, text?: string | null) {
+  await c.query(`INSERT INTO order_log (order_id, user_id, action, text) VALUES ($1,$2,$3,$4)`, [orderId, userId ?? null, action, text ?? null]);
+}
+
+/**
+ * Statuswechsel mit Nummernvergabe: Ein Angebot trägt die AN-Nummer; wird es beauftragt,
+ * bekommt es eine AU-Nummer, die AN-Nummer bleibt als Angebotsnummer erhalten.
+ */
+async function applyStatus(c: PoolClient, id: number, from: string, to: string, userId: number) {
+  if (from === to) return;
+  if (from === "quote" && to !== "cancelled") {
+    const cur = (await c.query(`SELECT number, quote_number FROM orders WHERE id=$1`, [id])).rows[0];
+    if (cur.number === cur.quote_number) {
+      const number = await nextNumber(c, "order");
+      await c.query(`UPDATE orders SET number=$2 WHERE id=$1`, [id, number]);
+      // andere Versionen dieses Angebots sind damit erledigt
+      await c.query(
+        `UPDATE orders SET is_current_version=false WHERE id<>$1 AND version_root_id = (SELECT coalesce(version_root_id, id) FROM orders WHERE id=$1)
+            OR id = (SELECT version_root_id FROM orders WHERE id=$1)`, [id]);
+      await c.query(`UPDATE orders SET is_current_version=true WHERE id=$1`, [id]);
+      await logOrder(c, id, userId, "status", `Beauftragt: Angebot ${cur.quote_number} wird Auftrag ${number}`);
+      return;
+    }
+  }
+  await logOrder(c, id, userId, "status", `Status ${statusText[from] ?? from} → ${statusText[to] ?? to}`);
+}
+
 /** Verfügbare Menge eines Artikels im Zeitraum (Bestand minus Belegung durch bestätigte Aufträge). */
 export async function availability(articleId: number, start: string, end: string, excludeOrderId?: number) {
   const { rows } = await pool.query(
@@ -140,8 +172,8 @@ export function orderSums(order: { discount_bp: number; sale_discount_bp: number
 export async function orderRoutes(app: FastifyInstance) {
   // Auftragsliste mit Netto, Bearbeiter und Status-Kennzeichen (Packschein, Faktura)
   app.get("/api/orders", async (req) => {
-    const { status, customer_id, owner_id, q, recipient_id } =
-      req.query as { status?: string; customer_id?: string; owner_id?: string; q?: string; recipient_id?: string };
+    const { status, customer_id, owner_id, q, recipient_id, versions } =
+      req.query as { status?: string; customer_id?: string; owner_id?: string; q?: string; recipient_id?: string; versions?: string };
     const { rows } = await pool.query(
       `SELECT o.*, coalesce(c.company, trim(coalesce(c.first_name,'')||' '||coalesce(c.last_name,''))) AS customer_name,
               u.initials AS owner_initials, u.name AS owner_name,
@@ -159,12 +191,13 @@ export async function orderRoutes(app: FastifyInstance) {
          AND ($1::text IS NULL OR o.status = ANY(string_to_array($1, ',')))
          AND ($2::int IS NULL OR o.customer_id=$2)
          AND ($3::int IS NULL OR o.owner_id=$3)
-         AND ($4::text IS NULL OR o.number ILIKE '%'||$4||'%' OR o.title ILIKE '%'||$4||'%' OR c.company ILIKE '%'||$4||'%'
+         AND ($4::text IS NULL OR o.number ILIKE '%'||$4||'%' OR o.quote_number ILIKE '%'||$4||'%' OR o.title ILIKE '%'||$4||'%' OR c.company ILIKE '%'||$4||'%'
               OR c.last_name ILIKE '%'||$4||'%' OR o.venue ILIKE '%'||$4||'%')
          AND ($6::int IS NULL OR coalesce(o.invoice_recipient_id, c.invoice_recipient_id, c.id)=$6)
+         AND ($7 OR o.is_current_version)
        ORDER BY o.number DESC LIMIT 1000`,
       [status || null, customer_id ? Number(customer_id) : null, owner_id ? Number(owner_id) : null, q || null, sessionOf(req).mandant_id,
-       recipient_id ? Number(recipient_id) : null]);
+       recipient_id ? Number(recipient_id) : null, versions === "1"]);
     return rows;
   });
 
@@ -180,6 +213,13 @@ export async function orderRoutes(app: FastifyInstance) {
     o.invoices = (await pool.query(
       `SELECT i.id, i.number, i.kind, i.status, i.total_gross FROM invoices i JOIN invoice_orders io ON io.invoice_id=i.id
        WHERE io.order_id=$1 ORDER BY i.id`, [id])).rows;
+    o.schedule = (await pool.query(`SELECT * FROM order_schedule WHERE order_id=$1 ORDER BY position`, [id])).rows;
+    o.tasks = (await pool.query(`SELECT * FROM order_tasks WHERE order_id=$1 ORDER BY due_at NULLS LAST, id`, [id])).rows;
+    o.log = (await pool.query(
+      `SELECT l.*, u.name AS user_name FROM order_log l LEFT JOIN users u ON u.id=l.user_id WHERE l.order_id=$1 ORDER BY l.at DESC, l.id DESC`, [id])).rows;
+    o.versions = (await pool.query(
+      `SELECT id, number, version, is_current_version, status, created_at FROM orders
+       WHERE coalesce(version_root_id, id) = $1 ORDER BY version`, [o.version_root_id ?? o.id])).rows;
     o.created_by_name = o.created_by ? (await pool.query(`SELECT name FROM users WHERE id=$1`, [o.created_by])).rows[0]?.name : null;
     return o;
   });
@@ -194,12 +234,14 @@ export async function orderRoutes(app: FastifyInstance) {
     const s = sessionOf(req);
     return tx(async (c) => {
       d.owner_id ??= s.user_id;
-      const number = await nextNumber(c, "order");
+      const isQuote = d.status === "quote";
+      const number = await nextNumber(c, isQuote ? "quote" : "order");
       const o = (await c.query(
-        `INSERT INTO orders (number, mandant_id, created_by, ${headCols.join(",")})
-         VALUES ($1,$2,$3,${headCols.map((_, i) => `$${i + 4}`).join(",")}) RETURNING *`,
-        [number, s.mandant_id, s.user_id, ...headValues(d)])).rows[0];
+        `INSERT INTO orders (number, quote_number, mandant_id, created_by, ${headCols.join(",")})
+         VALUES ($1,$2,$3,$4,${headCols.map((_, i) => `$${i + 5}`).join(",")}) RETURNING *`,
+        [number, isQuote ? number : null, s.mandant_id, s.user_id, ...headValues(d)])).rows[0];
       await insertItems(c, o.id, d);
+      await logOrder(c, o.id, s.user_id, "angelegt", `${isQuote ? "Angebot" : "Auftrag"} ${number} angelegt`);
       return o;
     });
   });
@@ -212,12 +254,14 @@ export async function orderRoutes(app: FastifyInstance) {
       const cur = (await c.query(`SELECT status FROM orders WHERE id=$1 FOR UPDATE`, [id])).rows[0];
       if (!cur) return reply.code(404).send({ error: "Vorgang nicht gefunden" });
       if (cur.status === "invoiced") return reply.code(409).send({ error: "Verrechnete Aufträge können nicht mehr geändert werden" });
-      const o = (await c.query(
-        `UPDATE orders SET ${headCols.map((k, i) => `${k}=$${i + 2}`).join(",")} WHERE id=$1 RETURNING *`,
-        [id, ...headValues(d)])).rows[0];
+      await c.query(
+        `UPDATE orders SET ${headCols.map((k, i) => `${k}=$${i + 2}`).join(",")} WHERE id=$1`, [id, ...headValues(d)]);
       await c.query(`DELETE FROM order_items WHERE order_id=$1`, [id]);
       await insertItems(c, id, d);
-      return o;
+      const uid = sessionOf(req).user_id;
+      if (cur.status !== d.status) await applyStatus(c, id, cur.status, d.status, uid);
+      else await logOrder(c, id, uid, "geändert", `Gespeichert (${d.items.filter((i) => !i.is_component).length} Positionen)`);
+      return (await c.query(`SELECT * FROM orders WHERE id=$1`, [id])).rows[0];
     });
   });
 
@@ -226,11 +270,13 @@ export async function orderRoutes(app: FastifyInstance) {
     const id = Number((req.params as { id: string }).id);
     const s = sessionOf(req);
     return tx(async (c) => {
-      const number = await nextNumber(c, "order");
+      const number = await nextNumber(c, "quote");
       const o = (await c.query(
-        `INSERT INTO orders (number, mandant_id, created_by, ${headCols.join(",")})
-         SELECT $2, $3, $4, ${headCols.map((k) => (k === "status" ? `'quote'` : k === "finished" ? "false" : k === "owner_id" ? "$4" : k)).join(",")}
+        `INSERT INTO orders (number, quote_number, mandant_id, created_by, ${headCols.join(",")})
+         SELECT $2, $2, $3, $4, ${headCols.map((k) => (k === "status" ? `'quote'` : k === "finished" ? "false" : k === "owner_id" ? "$4" : k)).join(",")}
          FROM orders WHERE id=$1 RETURNING *`, [id, number, s.mandant_id, s.user_id])).rows[0];
+      const src = (await c.query(`SELECT number FROM orders WHERE id=$1`, [id])).rows[0];
+      await logOrder(c, o.id, s.user_id, "angelegt", `Angebot ${number} als Kopie von ${src.number} angelegt`);
       await c.query(
         `INSERT INTO order_items (order_id, position, item_type, article_id, text, quantity, spare_quantity, unit_price, hours,
                                   billed_days_milli, discount_bp, vat_rate_bp, is_component)
@@ -238,6 +284,99 @@ export async function orderRoutes(app: FastifyInstance) {
                 vat_rate_bp, is_component FROM order_items WHERE order_id=$1 ORDER BY position`, [id, o.id]);
       return o;
     });
+  });
+
+  // Neue Angebotsversion: Kopie mit gleicher Angebotsnummer und nächster Versionsnummer, wird die aktuelle
+  app.post("/api/orders/:id/new-version", async (req, reply) => {
+    const id = Number((req.params as { id: string }).id);
+    const s = sessionOf(req);
+    return tx(async (c) => {
+      const src = (await c.query(`SELECT * FROM orders WHERE id=$1 FOR UPDATE`, [id])).rows[0];
+      if (!src) return reply.code(404).send({ error: "Vorgang nicht gefunden" });
+      if (src.status !== "quote") return reply.code(409).send({ error: "Neue Versionen gibt es nur für Angebote" });
+      const root = src.version_root_id ?? src.id;
+      const base = (await c.query(`SELECT quote_number FROM orders WHERE id=$1`, [root])).rows[0].quote_number ?? src.number;
+      const version = (await c.query(`SELECT max(version)+1 AS v FROM orders WHERE coalesce(version_root_id, id)=$1`, [root])).rows[0].v;
+      const number = `${base}-${version}`;
+      await c.query(`UPDATE orders SET is_current_version=false WHERE coalesce(version_root_id, id)=$1`, [root]);
+      const o = (await c.query(
+        `INSERT INTO orders (number, quote_number, version, version_root_id, is_current_version, mandant_id, created_by, ${headCols.join(",")})
+         SELECT $2, $2, $3, $4, true, mandant_id, $5, ${headCols.join(",")} FROM orders WHERE id=$1 RETURNING *`,
+        [id, number, version, root, s.user_id])).rows[0];
+      await c.query(
+        `INSERT INTO order_items (order_id, position, item_type, article_id, text, quantity, spare_quantity, unit_price, hours,
+                                  billed_days_milli, discount_bp, vat_rate_bp, is_component)
+         SELECT $2, position, item_type, article_id, text, quantity, spare_quantity, unit_price, hours, billed_days_milli, discount_bp,
+                vat_rate_bp, is_component FROM order_items WHERE order_id=$1 ORDER BY position`, [id, o.id]);
+      await c.query(
+        `INSERT INTO order_schedule (order_id, position, phase, start_at, end_at, description, responsible_id, reminder)
+         SELECT $2, position, phase, start_at, end_at, description, responsible_id, reminder FROM order_schedule WHERE order_id=$1`, [id, o.id]);
+      await logOrder(c, o.id, s.user_id, "version", `Version ${version} aus ${src.number} erstellt`);
+      await logOrder(c, id, s.user_id, "version", `Neue Version ${number} erstellt`);
+      return o;
+    });
+  });
+
+  // Zeitplan komplett ersetzen
+  const Phase = z.object({
+    phase: z.string().min(1), start_at: z.string().nullish(), end_at: z.string().nullish(), description: z.string().nullish(),
+    responsible_id: z.number().int().nullish(), reminder: z.boolean().default(false),
+  });
+  app.put("/api/orders/:id/schedule", async (req) => {
+    const id = Number((req.params as { id: string }).id);
+    const list = z.array(Phase).parse(req.body);
+    return tx(async (c) => {
+      await c.query(`DELETE FROM order_schedule WHERE order_id=$1`, [id]);
+      let pos = 1;
+      for (const p of list)
+        await c.query(
+          `INSERT INTO order_schedule (order_id, position, phase, start_at, end_at, description, responsible_id, reminder)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [id, pos++, p.phase, p.start_at || null, p.end_at || null, p.description ?? null, p.responsible_id ?? null, p.reminder]);
+      return (await c.query(`SELECT * FROM order_schedule WHERE order_id=$1 ORDER BY position`, [id])).rows;
+    });
+  });
+
+  // Aufgaben
+  const Task = z.object({
+    topic: z.string().min(1), due_at: z.string().nullish(), responsible_id: z.number().int().nullish(),
+    status: z.enum(["open", "partial", "done"]).default("open"), notes: z.string().nullish(),
+  });
+  app.post("/api/orders/:id/tasks", async (req) => {
+    const id = Number((req.params as { id: string }).id);
+    const t = Task.parse(req.body);
+    const row = (await pool.query(
+      `INSERT INTO order_tasks (order_id, topic, due_at, responsible_id, status, notes) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+      [id, t.topic, t.due_at || null, t.responsible_id ?? null, t.status, t.notes ?? null])).rows[0];
+    await logOrder(pool, id, sessionOf(req).user_id, "aufgabe", `Aufgabe angelegt: ${t.topic}`);
+    return row;
+  });
+  app.put("/api/tasks/:id", async (req) => {
+    const id = Number((req.params as { id: string }).id);
+    const t = Task.parse(req.body);
+    const row = (await pool.query(
+      `UPDATE order_tasks SET topic=$2, due_at=$3, responsible_id=$4, status=$5, notes=$6 WHERE id=$1 RETURNING *`,
+      [id, t.topic, t.due_at || null, t.responsible_id ?? null, t.status, t.notes ?? null])).rows[0];
+    if (row && t.status === "done") await logOrder(pool, row.order_id, sessionOf(req).user_id, "aufgabe", `Aufgabe erledigt: ${t.topic}`);
+    return row;
+  });
+  app.delete("/api/tasks/:id", async (req) => {
+    await pool.query(`DELETE FROM order_tasks WHERE id=$1`, [Number((req.params as { id: string }).id)]);
+    return { ok: true };
+  });
+  // Offene Aufgaben aller Vorgänge (für die Startseite / Agenda)
+  app.get("/api/tasks", async (req) =>
+    (await pool.query(
+      `SELECT t.*, o.number, o.title, u.initials AS responsible_initials FROM order_tasks t JOIN orders o ON o.id=t.order_id
+       LEFT JOIN users u ON u.id=t.responsible_id
+       WHERE o.mandant_id=$1 AND t.status<>'done' ORDER BY t.due_at NULLS LAST`, [sessionOf(req).mandant_id])).rows);
+
+  // Notiz ins Vorgangslogbuch
+  app.post("/api/orders/:id/log", async (req) => {
+    const id = Number((req.params as { id: string }).id);
+    const { text } = z.object({ text: z.string().min(1) }).parse(req.body);
+    await logOrder(pool, id, sessionOf(req).user_id, "notiz", text);
+    return { ok: true };
   });
 
   // Materialdisposition: Belegung je Artikel und Tag in einem Zeitraum
@@ -291,6 +430,11 @@ export async function orderRoutes(app: FastifyInstance) {
   app.patch("/api/orders/:id/status", async (req) => {
     const id = Number((req.params as { id: string }).id);
     const { status } = z.object({ status: Order.shape.status }).parse(req.body);
-    return (await pool.query(`UPDATE orders SET status=$2 WHERE id=$1 RETURNING *`, [id, status])).rows[0];
+    return tx(async (c) => {
+      const cur = (await c.query(`SELECT status FROM orders WHERE id=$1 FOR UPDATE`, [id])).rows[0];
+      await c.query(`UPDATE orders SET status=$2 WHERE id=$1`, [id, status]);
+      if (cur) await applyStatus(c, id, cur.status, status, sessionOf(req).user_id);
+      return (await c.query(`SELECT * FROM orders WHERE id=$1`, [id])).rows[0];
+    });
   });
 }

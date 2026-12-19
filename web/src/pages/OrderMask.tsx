@@ -3,6 +3,7 @@ import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { Boxes, PenLine, Wrench, Truck, Heading, Sigma, BookMarked, CopyPlus, Trash2, Search } from 'lucide-react'
 import { api, chf, customerName, fromLocalInput, invoiceKind, invoiceStatus, itemTypeLabel, packingStatus, toLocalInput } from '../api'
 import Win from '../components/Win'
+import { LogTab, ScheduleTab, TasksTab } from '../components/OrderTabs'
 import { useSession } from '../session'
 
 type Item = {
@@ -203,6 +204,9 @@ export default function OrderMask() {
   async function packingNote() {
     try { const p = await api(`/orders/${id}/packing-notes`, { body: {} }); nav(`/packscheine/${p.id}`) } catch (e: any) { setMsg(e.message) }
   }
+  async function newVersion() {
+    try { const n = await api(`/orders/${id}/new-version`, { body: {} }); nav(`/auftraege/${n.id}`) } catch (e: any) { setMsg(e.message) }
+  }
   async function duplicateOrder() {
     const n = await api(`/orders/${id}/duplicate`, { body: {} }); nav(`/auftraege/${n.id}`)
   }
@@ -248,6 +252,14 @@ export default function OrderMask() {
     <Win title={isNew ? 'Neues Mietangebot' : `${docTitle} Nr. ${o.number}`} wide info={<>
       <span>{docTitle}</span>
       {!isNew && <span>{o.created_by_name ?? ''} {o.created_at && new Date(o.created_at).toLocaleString('de-CH')}</span>}
+      {!isNew && o.quote_number && o.quote_number !== o.number && <span className="muted">aus Angebot {o.quote_number}</span>}
+      {!isNew && (o.versions?.length > 1 || o.status === 'quote') && <>
+        <span className="muted">Version</span>
+        <select value={o.id} onChange={(e) => nav(`/auftraege/${e.target.value}`)}>
+          {(o.versions ?? []).map((v: any) => <option key={v.id} value={v.id}>{v.version}{v.is_current_version ? ' (aktuell)' : ''}</option>)}
+        </select>
+        {o.status === 'quote' && <button onClick={newVersion} title="Kopie als neue Angebotsversion">Neue Version</button>}
+      </>}
       <span className="spacer" />
       <label className="check"><input type="checkbox" checked={!!o.vip} onChange={(e) => set('vip')(e.target.checked)} /> V.I.P.</label>
       <label className="check"><input type="checkbox" checked={!!o.finished} onChange={(e) => set('finished')(e.target.checked)} /> Beendet</label>
@@ -285,7 +297,7 @@ export default function OrderMask() {
 
         <div>
           <div className="tabbar">
-            {['Übersicht', 'Daten', 'Logistik', 'Notizen', ...(isNew ? [] : ['Packscheine', 'Finanzen'])].map((t) =>
+            {['Übersicht', 'Daten', ...(isNew ? [] : ['Zeitplan']), 'Logistik', ...(isNew ? [] : ['Aufgaben']), 'Notizen', ...(isNew ? [] : ['Packscheine', 'Finanzen', 'Logbuch'])].map((t) =>
               <button key={t} className={t === tab ? 'tab active' : 'tab'} onClick={() => setTab(t)}>{t}</button>)}
           </div>
           <div className="tabbody" style={{ minHeight: 190 }}>
@@ -340,6 +352,9 @@ export default function OrderMask() {
                 <textarea rows={5} style={{ width: '100%' }} value={o.pickup_address ?? ''} onChange={(e) => set('pickup_address')(e.target.value)} placeholder="leer = wie Lieferadresse" />
               </div>
             </div>}
+            {tab === 'Zeitplan' && <ScheduleTab order={o} users={users} reload={load} />}
+            {tab === 'Aufgaben' && <TasksTab order={o} users={users} reload={load} />}
+            {tab === 'Logbuch' && <LogTab order={o} reload={load} />}
             {tab === 'Notizen' && <textarea rows={8} style={{ width: '100%' }} value={o.notes ?? ''} onChange={(e) => set('notes')(e.target.value)} />}
             {tab === 'Packscheine' && <>
               <table><thead><tr><th>Packschein</th><th>Status</th><th>Packdatum</th></tr></thead>

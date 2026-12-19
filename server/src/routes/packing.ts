@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import type { PoolClient } from "pg";
 import { z } from "zod";
 import { pool, nextNumber, tx } from "../db/pool.js";
+import { logOrder } from "./orders.js";
 
 const httpError = (statusCode: number, message: string) => Object.assign(new Error(message), { statusCode });
 
@@ -59,9 +60,11 @@ export async function packingRoutes(app: FastifyInstance) {
       if (!o) throw httpError(404, "Auftrag nicht gefunden");
       if (o.status === "quote") throw httpError(409, "Bitte zuerst die Offerte bestätigen");
       const number = await nextNumber(c, "packing_note");
-      return (await c.query(
+      const p = (await c.query(
         `INSERT INTO packing_notes (number, order_id, pack_date) VALUES ($1,$2,$3) RETURNING *`,
         [number, orderId, o.dispo_start])).rows[0];
+      await logOrder(c, orderId, req.session?.user_id, "packschein", `Packschein ${number} erstellt`);
+      return p;
     });
   });
 

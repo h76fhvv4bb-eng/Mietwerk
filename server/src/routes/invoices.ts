@@ -3,6 +3,7 @@ import type pg from "pg";
 import { z } from "zod";
 import { pool, nextNumber, tx } from "../db/pool.js";
 import { lineNet, totals, monthRange } from "../billing.js";
+import { logOrder } from "./orders.js";
 
 /** Effektiver Rechnungsempfänger eines Auftrags: Auftrag > Standard des Kunden > Kunde selbst */
 export const recipientSql = `coalesce(o.invoice_recipient_id, c.invoice_recipient_id, c.id)`;
@@ -70,6 +71,7 @@ async function createInvoice(
       all.push(line);
     }
     await c.query(`UPDATE orders SET status='invoiced' WHERE id=$1`, [o.id]);
+    await logOrder(c, o.id, null, "rechnung", `${{ single: "Rechnung", collective: "Sammelrechnung", monthly: "Monatsrechnung" }[kind]} ${number} erstellt`);
   }
   const t = totals(all);
   return (await c.query(
@@ -133,6 +135,8 @@ export async function invoiceRoutes(app: FastifyInstance) {
       await c.query(`UPDATE invoices SET status='cancelled' WHERE id=$1`, [id]);
       await c.query(
         `UPDATE orders SET status='returned' WHERE status='invoiced' AND id IN (SELECT order_id FROM invoice_orders WHERE invoice_id=$1)`, [id]);
+      for (const r of (await c.query(`SELECT order_id FROM invoice_orders WHERE invoice_id=$1`, [id])).rows)
+        await logOrder(c, r.order_id, req.session?.user_id, "rechnung", `Rechnung ${inv.number} storniert (Gutschrift ${number})`);
       return cn;
     });
   });

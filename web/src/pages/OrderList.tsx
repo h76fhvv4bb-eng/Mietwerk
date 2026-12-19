@@ -13,6 +13,7 @@ export default function OrderList() {
   const [owner, setOwner] = useState('')
   const [users, setUsers] = useState<any[]>([])
   const [q, setQ] = useState('')
+  const [allVersions, setAllVersions] = useState(false)
   const [rows, setRows] = useState<any[]>([])
   const [sel, setSel] = useState<number | null>(null)
   const nav = useNavigate()
@@ -21,9 +22,9 @@ export default function OrderList() {
   useEffect(() => { api('/users').then(setUsers) }, [])
   useEffect(() => {
     const status = Object.entries(groups).filter(([k]) => show[k]).flatMap(([, v]) => v).join(',') || 'none'
-    const t = setTimeout(() => api(`/orders?status=${status}${owner ? `&owner_id=${owner}` : ''}${q ? `&q=${encodeURIComponent(q)}` : ''}`).then(setRows), 150)
+    const t = setTimeout(() => api(`/orders?status=${status}${owner ? `&owner_id=${owner}` : ''}${q ? `&q=${encodeURIComponent(q)}` : ''}${allVersions ? '&versions=1' : ''}`).then(setRows), 150)
     return () => clearTimeout(t)
-  }, [show, owner, q])
+  }, [show, owner, q, allVersions])
 
   const title = typ === 'AN' ? 'Angebotsliste' : typ === 'AU' ? 'Auftragsliste' : 'Vorgangsliste'
   async function duplicate() {
@@ -40,6 +41,7 @@ export default function OrderList() {
         <button className="ibtn" title="Duplizieren" disabled={!sel} onClick={duplicate}><Copy size={22} /></button>
         <div className="filterchecks">
           {Object.keys(groups).map((k) => <label key={k}><input type="checkbox" checked={show[k]} onChange={(e) => setShow({ ...show, [k]: e.target.checked })} />{k}</label>)}
+          <label title="auch ältere Angebotsversionen zeigen"><input type="checkbox" checked={allVersions} onChange={(e) => setAllVersions(e.target.checked)} />alle Versionen</label>
         </div>
         <select value={owner} onChange={(e) => setOwner(e.target.value)}>
           <option value="">Alle Bearbeiter</option>
@@ -59,7 +61,7 @@ export default function OrderList() {
               <tr key={o.id} className={sel === o.id ? 'click sel' : 'click'} onClick={() => setSel(o.id)} onDoubleClick={() => nav(`/auftraege/${o.id}`)}>
                 <td><span className={`sa ${o.status}`} title={orderStatus[o.status]} /></td>
                 <td>{o.owner_initials}</td>
-                <td>{o.number}</td>
+                <td style={{ opacity: o.is_current_version ? 1 : 0.5 }}>{o.number}</td>
                 <td><span className={o.packing_notes ? 'dot on' : 'dot'} /></td>
                 <td><span className={o.all_returned ? 'dot done' : 'dot'} /></td>
                 <td><span className={o.invoices ? 'dot done' : o.status === 'quote' ? 'dot' : 'dot on'} /></td>
