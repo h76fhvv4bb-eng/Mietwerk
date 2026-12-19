@@ -33,18 +33,20 @@ async function createInvoice(
 
   const number = await nextNumber(c, "invoice");
   const inv = (await c.query(
-    `INSERT INTO invoices (number, kind, customer_id, billing_address_id, address_snapshot, period_from, period_to, due_date)
-     VALUES ($1,$2,$3,$4,$5,$6,$7, current_date + $8::int) RETURNING *`,
-    [number, kind, customer.id, billingId, snapshot, opts.period?.from ?? null, opts.period?.to ?? null, customer.payment_days])).rows[0];
+    `INSERT INTO invoices (number, kind, customer_id, billing_address_id, address_snapshot, period_from, period_to, due_date, mandant_id)
+     VALUES ($1,$2,$3,$4,$5,$6,$7, current_date + $8::int, $9) RETURNING *`,
+    [number, kind, customer.id, billingId, snapshot, opts.period?.from ?? null, opts.period?.to ?? null, customer.payment_days,
+     orders[0].mandant_id])).rows[0];
 
   const all: Parameters<typeof totals>[0] = [];
   let pos = 1;
   for (const o of orders) {
     await c.query(`INSERT INTO invoice_orders VALUES ($1,$2)`, [inv.id, o.id]);
-    const items = (await c.query(`SELECT * FROM order_items WHERE order_id=$1 AND NOT is_component ORDER BY position`, [o.id])).rows;
+    const items = (await c.query(`SELECT * FROM order_items WHERE order_id=$1 AND NOT is_component AND item_type IN ('rental','sale','service','transport') ORDER BY position`, [o.id])).rows;
     for (const it of items) {
       // Auftragsrabatt wird in den Positionsrabatt eingerechnet
-      const discount = 10000 - Math.round(((10000 - it.discount_bp) * (10000 - o.discount_bp)) / 10000);
+      const header = it.item_type === "rental" ? o.discount_bp : it.item_type === "sale" ? o.sale_discount_bp : 0;
+      const discount = 10000 - Math.round(((10000 - it.discount_bp) * (10000 - header)) / 10000);
       const line = { ...it, discount_bp: discount };
       await c.query(
         `INSERT INTO invoice_items (invoice_id, order_id, position, text, quantity, unit_price, billed_days_milli, discount_bp, vat_rate_bp, line_net, article_id)
@@ -54,18 +56,18 @@ async function createInvoice(
     }
     await c.query(`UPDATE orders SET status='invoiced' WHERE id=$1`, [o.id]);
   }
-  const t = totals(all, customer.discount_bp);
+  const t = totals(all);
   return (await c.query(
     `UPDATE invoices SET total_net=$2, total_vat=$3, total_gross=$4 WHERE id=$1 RETURNING *`,
     [inv.id, t.net, t.vat, t.gross])).rows[0];
 }
 
 export async function invoiceRoutes(app: FastifyInstance) {
-  app.get("/api/invoices", async () =>
+  app.get("/api/invoices", async (req) =>
     (await pool.query(
       `SELECT i.*, coalesce(c.company, c.last_name) AS customer_name,
               (SELECT array_agg(o.number) FROM invoice_orders io JOIN orders o ON o.id=io.order_id WHERE io.invoice_id=i.id) AS order_numbers
-       FROM invoices i JOIN customers c ON c.id=i.customer_id ORDER BY i.id DESC LIMIT 500`)).rows);
+       FROM invoices i JOIN customers c ON c.id=i.customer_id WHERE i.mandant_id=$1 ORDER BY i.id DESC LIMIT 500`, [req.session!.mandant_id])).rows);
 
   app.get("/api/invoices/:id", async (req, reply) => {
     const id = Number((req.params as { id: string }).id);
@@ -105,9 +107,9 @@ export async function invoiceRoutes(app: FastifyInstance) {
       const number = await nextNumber(c, "invoice");
       const cn = (await c.query(
         `INSERT INTO invoices (number, kind, status, customer_id, billing_address_id, address_snapshot, period_from, period_to,
-                               due_date, credited_invoice_id, total_net, total_vat, total_gross)
+                               due_date, credited_invoice_id, total_net, total_vat, total_gross, mandant_id)
          SELECT $2, 'credit_note', 'issued', customer_id, billing_address_id, address_snapshot, period_from, period_to,
-                current_date, id, total_net, total_vat, total_gross FROM invoices WHERE id=$1 RETURNING *`, [id, number])).rows[0];
+                current_date, id, total_net, total_vat, total_gross, mandant_id FROM invoices WHERE id=$1 RETURNING *`, [id, number])).rows[0];
       await c.query(
         `INSERT INTO invoice_items (invoice_id, order_id, position, text, quantity, unit_price, billed_days_milli, discount_bp, vat_rate_bp, line_net, article_id)
          SELECT $2, order_id, position, text, quantity, unit_price, billed_days_milli, discount_bp, vat_rate_bp, line_net, article_id
@@ -121,13 +123,13 @@ export async function invoiceRoutes(app: FastifyInstance) {
   });
 
   // Mahn- und OP-Liste: ausgestellte, nicht voll bezahlte Rechnungen
-  app.get("/api/invoices/open-items", async () =>
+  app.get("/api/invoices/open-items", async (req) =>
     (await pool.query(
       `SELECT i.id, i.number, i.kind, i.invoice_date, i.due_date, i.total_gross, coalesce(c.company, c.last_name) AS customer_name,
               coalesce((SELECT sum(amount) FROM payments p WHERE p.invoice_id=i.id),0)::int AS paid,
               greatest(current_date - i.due_date, 0) AS days_overdue
        FROM invoices i JOIN customers c ON c.id=i.customer_id
-       WHERE i.status='issued' AND i.kind <> 'credit_note' ORDER BY i.due_date`)).rows);
+       WHERE i.status='issued' AND i.kind <> 'credit_note' AND i.mandant_id=$1 ORDER BY i.due_date`, [req.session!.mandant_id])).rows);
 
   // Einzelrechnung aus einem Auftrag
   app.post("/api/invoices/from-order/:orderId", async (req) => {

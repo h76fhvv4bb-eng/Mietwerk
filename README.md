@@ -4,17 +4,20 @@ Vermiet- und Eventtechnik-Software als Web-App: ein Server hält die Daten, gear
 
 ## Aufbau
 
-Menüleiste mit den Bereichen **Stammdaten, Auftrag, Lager, Faktura, Statistik**, links der **Navigator** für den Schnellzugriff. Datensätze öffnen sich als Masken mit Registerkarten.
+Anmeldung mit Benutzer und Passwort, danach Wahl von **Mandant** (Firma) und **Lager**. Oben die Menüleiste **Datei, Stammdaten, Auftrag, Lager, Faktura, Statistik** und eine Symbolleiste mit Benutzerzeile. Listen und Masken öffnen sich als Fenster mit Titelzeile `[Mandant] Titel`.
 
 | Bereich | Inhalt |
 |---|---|
-| Stammdaten | Adressen (Kunden, Interessenten, Lieferanten, Eventlocations) mit Ansprechpartnern, Kondition und **separaten Rechnungsadressen**; Artikel mit Warengruppen-Baum, Preisen, Einzelgeräten oder Mengenbestand, **Materialliste (Zubehör/Sets)**, Artikelhistorie, **QR-Etiketten** |
-| Auftrag | Angebots- und Auftragsliste, Auftragsmaske (Kopfdaten, Positionen mit Verfügbarkeit, Zeiten & Dispo, Lieferung, Packscheine, Rechnungen), Disposition mit Konfliktliste |
+| Stammdaten | Adressen (Kunden, Interessenten, Lieferanten, Eventlocations) mit Ansprechpartnern, Kondition und **separaten Rechnungsadressen**; Artikelliste mit Warengruppenbaum (Bestand Miete/Verkauf); Artikelmaske mit Registerkarten Artikel, Miete (Pauschal-/Tagespreis, Staffel, Kaution, festes und optionales Material), Verkauf, Lagerbestand (Einzelgeräte oder Menge), Lieferanten, Historie; **QR-Etiketten**; Artikelsuche |
+| Auftrag | Vorgangsliste mit Filter Angebot/Auftrag/Rechnung, Bearbeiter und Volltextsuche; Angebots-/Auftragsmaske mit Kundendaten, Dispo- und Eventzeit, Rabatt Miete/Verkauf, Kapiteln, Positionstypen (Artikel, freie Position, Service, Transport, Überschrift, Zwischensumme), Spare-Menge, Verfügbarkeit und Konditionen; Disposition mit Konfliktliste; **TeamAgenda** (Zeitleiste und Monat) |
 | Lager | Packscheine mit Soll/Ist, Check-Out und Check-In per QR-Code, Handscanner oder Kamera; Rückkehrerliste |
 | Faktura | Einzelrechnung, **Sammelrechnung**, **Monatsabrechnung**, Ausstellen, Zahlungseingang, Storno-Gutschrift, Mahn- & OP-Liste |
 | Statistik | Artikel-Umsatz, Kunden-Umsatz, Faktura-Umsatz pro Monat |
+| Einstellungen | Benutzer mit Rollen und Kürzel, Mandanten und Lager, Faktorenstaffeln |
 
-Mietzeitraum (wird berechnet) und Dispozeitraum (Material ist blockiert, inkl. Auf-/Abbau) sind getrennt. Berechnungstage kommen aus der Faktorenstaffel und lassen sich pro Auftrag überschreiben.
+Eventzeit (wird berechnet) und Dispozeit (Material ist blockiert, inkl. Auf-/Abbau) sind getrennt. Berechnungstage kommen aus der Staffel des Artikels und lassen sich pro Auftrag überschreiben.
+
+Beim ersten Start fragt die App nach dem ersten Administrator und dem Firmennamen. Die Demodaten (`npm run demo-daten` im Ordner `server`) legen den Benutzer **Demo Admin** mit Passwort `demo1234` an.
 
 ## Betrieb mit Docker (empfohlen)
 

@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ZodError } from "zod";
 import { migrate } from "./db/migrate.js";
+import { authRoutes } from "./auth.js";
 import { customerRoutes } from "./routes/customers.js";
 import { articleRoutes } from "./routes/articles.js";
 import { orderRoutes } from "./routes/orders.js";
@@ -24,6 +25,8 @@ app.setErrorHandler((err: Error, _req, reply) => {
 });
 
 app.get("/api/health", async () => ({ ok: true }));
+// Anmeldung direkt (nicht gekapselt), damit der Prüf-Hook für alle Routen gilt
+await authRoutes(app);
 await app.register(customerRoutes);
 await app.register(articleRoutes);
 await app.register(orderRoutes);

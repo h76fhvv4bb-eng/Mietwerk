@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { addressKind, api, customerName } from '../api'
+import Win from '../components/Win'
 
 export default function AddressList() {
   const [params, setParams] = useSearchParams()
@@ -13,9 +14,9 @@ export default function AddressList() {
   const title = { customer: 'Kunden & Interessenten', supplier: 'Lieferanten', location: 'Eventlocations' }[art] ?? 'Adressen'
 
   return (
-    <>
+    <Win title={title} wide>
       <div className="listhead">
-        <h1>{title}</h1>
+        
         <select value={art} onChange={(e) => setParams({ art: e.target.value })}>
           <option value="customer">Kunden & Interessenten</option><option value="supplier">Lieferanten</option><option value="location">Eventlocations</option>
         </select>
@@ -35,6 +36,6 @@ export default function AddressList() {
           {rows.length === 0 && <tr><td colSpan={7} className="muted">Keine Adressen gefunden.</td></tr>}
         </tbody>
       </table>
-    </>
+    </Win>
   )
 }

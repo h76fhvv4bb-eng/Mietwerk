@@ -1,43 +1,82 @@
 import { useEffect, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
-import { api, fmtDate, orderStatus } from '../api'
+import { FilePlus2, FolderOpen, Copy, Printer, Search } from 'lucide-react'
+import { api, chf, fmtDate, orderStatus } from '../api'
+import Win from '../components/Win'
+
+const groups: Record<string, string[]> = { AN: ['quote'], AU: ['confirmed', 'out', 'returned'], RE: ['invoiced'] }
 
 export default function OrderList() {
-  const [params, setParams] = useSearchParams()
-  const status = params.get('status') ?? ''
-  const [rows, setRows] = useState<any[]>([])
+  const [params] = useSearchParams()
+  const typ = params.get('typ')
+  const [show, setShow] = useState<Record<string, boolean>>({ AN: !typ || typ === 'AN', AU: !typ || typ === 'AU', RE: !typ })
+  const [owner, setOwner] = useState('')
+  const [users, setUsers] = useState<any[]>([])
   const [q, setQ] = useState('')
+  const [rows, setRows] = useState<any[]>([])
+  const [sel, setSel] = useState<number | null>(null)
   const nav = useNavigate()
-  useEffect(() => { api(`/orders${status ? `?status=${status}` : ''}`).then(setRows) }, [status])
-  const title = status === 'quote' ? 'Angebotsliste' : status ? 'Auftragsliste' : 'Alle Vorgänge'
-  const shown = rows.filter((o) => !q || `${o.number} ${o.customer_name} ${o.title ?? ''}`.toLowerCase().includes(q.toLowerCase()))
+
+  useEffect(() => { setShow({ AN: !typ || typ === 'AN', AU: !typ || typ === 'AU', RE: !typ }) }, [typ])
+  useEffect(() => { api('/users').then(setUsers) }, [])
+  useEffect(() => {
+    const status = Object.entries(groups).filter(([k]) => show[k]).flatMap(([, v]) => v).join(',') || 'none'
+    const t = setTimeout(() => api(`/orders?status=${status}${owner ? `&owner_id=${owner}` : ''}${q ? `&q=${encodeURIComponent(q)}` : ''}`).then(setRows), 150)
+    return () => clearTimeout(t)
+  }, [show, owner, q])
+
+  const title = typ === 'AN' ? 'Angebotsliste' : typ === 'AU' ? 'Auftragsliste' : 'Vorgangsliste'
+  async function duplicate() {
+    if (!sel) return
+    const o = await api(`/orders/${sel}/duplicate`, { body: {} })
+    nav(`/auftraege/${o.id}`)
+  }
 
   return (
-    <>
-      <div className="listhead">
-        <h1>{title}</h1>
-        <select value={status} onChange={(e) => setParams(e.target.value ? { status: e.target.value } : {})}>
-          <option value="">Alle Vorgänge</option>
-          <option value="quote">Angebote</option>
-          <option value="confirmed,out,returned">Laufende Aufträge</option>
-          {Object.entries(orderStatus).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+    <Win title={title} wide>
+      <div className="listbar">
+        <button className="ibtn" title="Mietangebot anlegen" onClick={() => nav('/auftraege/neu')}><FilePlus2 size={22} /></button>
+        <button className="ibtn" title="Öffnen" disabled={!sel} onClick={() => sel && nav(`/auftraege/${sel}`)}><FolderOpen size={22} /></button>
+        <button className="ibtn" title="Duplizieren" disabled={!sel} onClick={duplicate}><Copy size={22} /></button>
+        <div className="filterchecks">
+          {Object.keys(groups).map((k) => <label key={k}><input type="checkbox" checked={show[k]} onChange={(e) => setShow({ ...show, [k]: e.target.checked })} />{k}</label>)}
+        </div>
+        <select value={owner} onChange={(e) => setOwner(e.target.value)}>
+          <option value="">Alle Bearbeiter</option>
+          {users.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
         </select>
-        <input placeholder="Suchen" value={q} onChange={(e) => setQ(e.target.value)} />
+        <div className="search"><input placeholder="Überall" value={q} onChange={(e) => setQ(e.target.value)} /></div>
+        <Search size={18} className="muted" />
         <span className="spacer" />
-        <button className="primary" onClick={() => nav('/auftraege/neu')}>Mietangebot anlegen</button>
+        <button className="ibtn" title="Drucken" onClick={() => print()}><Printer size={22} /></button>
       </div>
-      <table>
-        <thead><tr><th>Nr.</th><th>Status</th><th>Kunde</th><th>Projekt / Veranstaltung</th><th>Mietbeginn</th><th>Mietende</th></tr></thead>
-        <tbody>
-          {shown.map((o) => (
-            <tr key={o.id} className="click" onClick={() => nav(`/auftraege/${o.id}`)}>
-              <td>{o.number}</td><td><span className={`badge ${o.status}`}>{orderStatus[o.status]}</span></td>
-              <td>{o.customer_name}</td><td>{o.title}</td><td>{fmtDate(o.start_at)}</td><td>{fmtDate(o.end_at)}</td>
-            </tr>
-          ))}
-          {shown.length === 0 && <tr><td colSpan={6} className="muted">Keine Vorgänge.</td></tr>}
-        </tbody>
-      </table>
-    </>
+      <div className="counter"><span /><span>Vorgänge: {sel ? rows.findIndex((r) => r.id === sel) + 1 : 0} / {rows.length}</span></div>
+      <div className="tablewrap">
+        <table>
+          <thead><tr><th>SA</th><th>BA</th><th>Nr.</th><th title="Packschein">PS</th><th title="Material zurück">A</th><th title="Faktura">F</th><th>Kunde</th><th className="num">Netto CHF</th><th>Projekt / Veranstaltung</th><th>Beginn</th><th>Ende</th></tr></thead>
+          <tbody>
+            {rows.map((o) => (
+              <tr key={o.id} className={sel === o.id ? 'click sel' : 'click'} onClick={() => setSel(o.id)} onDoubleClick={() => nav(`/auftraege/${o.id}`)}>
+                <td><span className={`sa ${o.status}`} title={orderStatus[o.status]} /></td>
+                <td>{o.owner_initials}</td>
+                <td>{o.number}</td>
+                <td><span className={o.packing_notes ? 'dot on' : 'dot'} /></td>
+                <td><span className={o.all_returned ? 'dot done' : 'dot'} /></td>
+                <td><span className={o.invoices ? 'dot done' : o.status === 'quote' ? 'dot' : 'dot on'} /></td>
+                <td>{o.customer_name}</td>
+                <td className="num">{chf(o.net)}</td>
+                <td>{o.title}</td>
+                <td>{fmtDate(o.start_at)}</td>
+                <td>{fmtDate(o.end_at)}</td>
+              </tr>
+            ))}
+            {rows.length === 0 && <tr><td colSpan={11} className="muted">Keine Vorgänge.</td></tr>}
+          </tbody>
+        </table>
+      </div>
+      <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>
+        Legende: SA <span className="sa quote" /> Angebot <span className="sa confirmed" /> Auftrag <span className="sa out" /> ausgegeben <span className="sa invoiced" /> verrechnet · PS Packschein vorhanden · A Material zurück · F abgerechnet (rot = offen). Doppelklick öffnet.
+      </div>
+    </Win>
   )
 }

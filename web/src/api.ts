@@ -5,6 +5,8 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   })
   const data = await res.json().catch(() => ({}))
+  // Sitzung abgelaufen: Anmeldedialog zeigen
+  if (res.status === 401 && !path.startsWith('/auth/')) window.dispatchEvent(new Event('mw-logout'))
   if (!res.ok) throw new Error(data.error ?? `Fehler ${res.status}`)
   return data
 }
@@ -46,3 +48,8 @@ export const toLocalInput = (iso?: string | null) => {
   const d = new Date(iso); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16)
 }
 export const fromLocalInput = (v?: string | null) => (v ? new Date(v).toISOString() : null)
+
+export const itemTypeLabel: Record<string, string> = {
+  rental: 'Miete', sale: 'Verkauf', service: 'Service', transport: 'Transport', chapter: 'Kapitel', heading: 'Überschrift', subtotal: 'Zwischensumme', text: 'Text',
+}
+export type Session = { user_id: number; user_name: string; role: string; mandant_id: number; mandant_name: string; mandant_code: string; warehouse_id: number | null; warehouse_name: string | null }

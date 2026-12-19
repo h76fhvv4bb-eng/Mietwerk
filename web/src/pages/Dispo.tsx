@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api, fmtDate } from '../api'
+import Win from '../components/Win'
 
 const iso = (d: Date) => d.toISOString().slice(0, 10)
 
@@ -22,8 +23,8 @@ export default function Dispo() {
   const cell = (aid: number, day: string) => rows.find((r) => r.article_id === aid && r.day === day)
 
   return (
-    <>
-      <h1>Materialdisposition</h1>
+    <Win title={'Materialdisposition'} wide>
+      
       <div className="toolbar">
         <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
         <select value={days} onChange={(e) => setDays(Number(e.target.value))}>
@@ -63,6 +64,6 @@ export default function Dispo() {
           </tbody>
         </table>
       </div>
-    </>
+    </Win>
   )
 }

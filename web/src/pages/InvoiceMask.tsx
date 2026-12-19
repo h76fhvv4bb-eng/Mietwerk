@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { api, chf, fmtDate, invoiceKind, invoiceStatus } from '../api'
+import Win from '../components/Win'
 import { MaskFooter, MoneyField } from '../components/ui'
 
 export default function InvoiceMask() {
@@ -20,7 +21,7 @@ export default function InvoiceMask() {
   async function act(fn: () => Promise<any>) { try { await fn(); setMsg(''); load() } catch (e: any) { setMsg(e.message) } }
 
   return (
-    <>
+    <Win title={`${invoiceKind[inv.kind]} ${inv.number}`} wide>
       <MaskFooter msg={msg}>
         {inv.status === 'draft' && <button className="primary" onClick={() => act(() => api(`/invoices/${id}/issue`, { body: {} }))}>Rechnung ausstellen</button>}
         {inv.status === 'issued' && !credit && <button onClick={() => setPay({ amount: inv.total_gross, paid_on: new Date().toISOString().slice(0, 10) })}>Zahlungseingang verbuchen</button>}
@@ -71,6 +72,6 @@ export default function InvoiceMask() {
           </tfoot>
         </table>
       </div>
-    </>
+    </Win>
   )
 }

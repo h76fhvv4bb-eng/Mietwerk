@@ -1,14 +1,19 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
 import type { PoolClient } from "pg";
 import { pool, nextNumber, tx } from "../db/pool.js";
-import { billedDaysMilli } from "../billing.js";
+import { billedDaysMilli, lineNet } from "../billing.js";
+
+const PRICED = ["rental", "sale", "service", "transport"] as const;
 
 const Item = z.object({
+  item_type: z.enum(["rental", "sale", "service", "transport", "chapter", "heading", "subtotal", "text"]).default("rental"),
   article_id: z.number().int().nullish(),
   text: z.string().optional(),
-  quantity: z.number().int().min(1).default(1),
+  quantity: z.number().int().min(0).default(1),
+  spare_quantity: z.number().int().min(0).default(0),
   unit_price: z.number().int().optional(),
+  hours: z.number().nullish(),
   discount_bp: z.number().int().min(0).max(10000).default(0),
   vat_rate_bp: z.number().int().optional(),
   is_component: z.boolean().optional(),
@@ -20,6 +25,7 @@ const Order = z.object({
   customer_id: z.number().int(),
   contact_id: z.number().int().nullish(),
   billing_address_id: z.number().int().nullish(),
+  owner_id: z.number().int().nullish(),
   title: z.string().nullish(),
   venue: z.string().nullish(),
   start_at: z.string(),
@@ -28,15 +34,35 @@ const Order = z.object({
   dispo_end: z.string().nullish(),
   billed_days_override_milli: z.number().int().min(0).nullish(),
   delivery_address: z.string().nullish(),
+  pickup_address: z.string().nullish(),
   offer_valid_until: z.string().nullish(),
   setup_at: z.string().nullish(),
   teardown_at: z.string().nullish(),
   delivery_kind: z.enum(["delivery", "pickup"]).default("delivery"),
+  self_delivery: z.boolean().default(false),
   location_id: z.number().int().nullish(),
   discount_bp: z.number().int().min(0).max(10000).default(0),
+  sale_discount_bp: z.number().int().min(0).max(10000).default(0),
+  weekend_rate: z.boolean().default(false),
+  vip: z.boolean().default(false),
+  finished: z.boolean().default(false),
   notes: z.string().nullish(),
   items: z.array(Item).default([]),
 });
+type OrderInput = z.infer<typeof Order>;
+
+/** Spalten des Auftragskopfs in fester Reihenfolge (ohne number, mandant_id) */
+const headCols = ["kind", "status", "customer_id", "contact_id", "billing_address_id", "owner_id", "title", "venue", "start_at", "end_at",
+  "dispo_start", "dispo_end", "billed_days_override_milli", "delivery_address", "pickup_address", "offer_valid_until", "setup_at",
+  "teardown_at", "delivery_kind", "self_delivery", "location_id", "discount_bp", "sale_discount_bp", "weekend_rate", "vip", "finished", "notes"] as const;
+const headValues = (d: OrderInput) => headCols.map((k) => {
+  if (k === "dispo_start") return d.dispo_start ?? d.start_at;
+  if (k === "dispo_end") return d.dispo_end ?? d.end_at;
+  const v = d[k as keyof OrderInput];
+  return v === undefined || v === "" ? null : v;
+});
+
+const sessionOf = (req: FastifyRequest) => req.session!;
 
 /** Verfügbare Menge eines Artikels im Zeitraum (Bestand minus Belegung durch bestätigte Aufträge). */
 export async function availability(articleId: number, start: string, end: string, excludeOrderId?: number) {
@@ -47,7 +73,7 @@ export async function availability(articleId: number, start: string, end: string
               END::int AS total
        FROM articles a WHERE a.id=$1),
      booked AS (
-       SELECT coalesce(sum(oi.quantity),0)::int AS used
+       SELECT coalesce(sum(oi.quantity + oi.spare_quantity),0)::int AS used
        FROM order_items oi JOIN orders o ON o.id=oi.order_id
        WHERE oi.article_id=$1 AND o.status IN ('confirmed','out','invoiced')
          AND tstzrange(o.dispo_start,o.dispo_end) && tstzrange($2::timestamptz,$3::timestamptz)
@@ -57,28 +83,31 @@ export async function availability(articleId: number, start: string, end: string
   return rows[0] ?? { total: 0, used: 0, free: 0 };
 }
 
-/** Dispozeitraum fällt auf den Mietzeitraum zurück, wenn nicht angegeben. */
-const extra = (d: z.infer<typeof Order>) => [
-  d.dispo_start ?? d.start_at, d.dispo_end ?? d.end_at, d.billed_days_override_milli ?? null,
-  d.delivery_address ?? null, d.offer_valid_until ?? null,
-  d.setup_at ?? null, d.teardown_at ?? null, d.delivery_kind, d.location_id ?? null,
-];
+async function factorsFor(c: PoolClient, tableId: number | null) {
+  const rows = (await c.query(
+    `SELECT r.days, r.factor_milli FROM factor_table_rows r
+     WHERE r.table_id = coalesce($1, (SELECT id FROM factor_tables WHERE name='standard'))`, [tableId])).rows;
+  return new Map<number, number>(rows.map((r) => [r.days, r.factor_milli]));
+}
 
-async function insertItems(c: PoolClient, orderId: number, d: z.infer<typeof Order>) {
-  const factors = new Map<number, number>(
-    (await c.query(`SELECT days, factor_milli FROM rental_factors`)).rows.map((r) => [r.days, r.factor_milli]));
-  const days = d.kind !== "rental" ? 1000
-    : d.billed_days_override_milli ?? billedDaysMilli(new Date(d.start_at), new Date(d.end_at), factors);
+async function insertItems(c: PoolClient, orderId: number, d: OrderInput) {
+  const start = new Date(d.start_at), end = new Date(d.end_at);
   let pos = 1;
   // Zubehörzeilen werden aus der Materialliste neu erzeugt, nicht vom Client übernommen
   for (const it of d.items.filter((i) => !i.is_component)) {
     const art = it.article_id ? (await c.query(`SELECT * FROM articles WHERE id=$1`, [it.article_id])).rows[0] : null;
+    const structural = !PRICED.includes(it.item_type as (typeof PRICED)[number]);
+    let days = 1000;
+    if (it.item_type === "rental" && !structural)
+      days = d.billed_days_override_milli ?? billedDaysMilli(start, end, await factorsFor(c, art?.factor_table_id ?? null));
+    const price = structural ? 0
+      : it.unit_price ?? (it.item_type === "sale" ? art?.sale_price : art?.day_price) ?? 0;
     const parent = (await c.query(
-      `INSERT INTO order_items (order_id, position, article_id, text, quantity, unit_price, billed_days_milli, discount_bp, vat_rate_bp)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
-      [orderId, pos++, it.article_id ?? null, it.text ?? art?.name ?? "",
-       it.quantity, it.unit_price ?? (d.kind === "rental" ? art?.day_price : art?.sale_price) ?? 0,
-       art?.kind === "rental" ? days : 1000, art?.not_discountable ? 0 : it.discount_bp, it.vat_rate_bp ?? art?.vat_rate_bp ?? 810])).rows[0];
+      `INSERT INTO order_items (order_id, position, item_type, article_id, text, quantity, spare_quantity, unit_price, hours,
+                                billed_days_milli, discount_bp, vat_rate_bp)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
+      [orderId, pos++, it.item_type, it.article_id ?? null, it.text ?? art?.name ?? "", structural ? 0 : it.quantity, it.spare_quantity,
+       price, it.hours ?? null, days, art?.not_discountable ? 0 : it.discount_bp, it.vat_rate_bp ?? art?.vat_rate_bp ?? 810])).rows[0];
     if (!art) continue;
     // Festes Zubehör (Materialliste) automatisch mitdisponieren, ohne eigenen Preis
     const comps = (await c.query(
@@ -86,33 +115,68 @@ async function insertItems(c: PoolClient, orderId: number, d: z.infer<typeof Ord
        WHERE ac.article_id=$1 AND ac.kind='fixed' ORDER BY a.name`, [art.id])).rows;
     for (const k of comps) {
       await c.query(
-        `INSERT INTO order_items (order_id, position, article_id, text, quantity, unit_price, billed_days_milli, discount_bp, vat_rate_bp, parent_item_id, is_component)
-         VALUES ($1,$2,$3,$4,$5,0,1000,0,$6,$7,true)`,
-        [orderId, pos++, k.id, k.name, k.quantity * it.quantity, k.vat_rate_bp, parent.id]);
+        `INSERT INTO order_items (order_id, position, item_type, article_id, text, quantity, unit_price, billed_days_milli, discount_bp,
+                                  vat_rate_bp, parent_item_id, is_component)
+         VALUES ($1,$2,$3,$4,$5,$6,0,1000,0,$7,$8,true)`,
+        [orderId, pos++, it.item_type, k.id, k.name, k.quantity * it.quantity, k.vat_rate_bp, parent.id]);
     }
   }
 }
 
+/** Summen eines Vorgangs nach Positionsart (Rappen) */
+export function orderSums(order: { discount_bp: number; sale_discount_bp: number }, items: any[]) {
+  const sums = { rental: 0, sale: 0, service: 0, transport: 0, net: 0, vat: 0 };
+  for (const it of items) {
+    if (it.is_component || !PRICED.includes(it.item_type)) continue;
+    const header = it.item_type === "rental" ? order.discount_bp : it.item_type === "sale" ? order.sale_discount_bp : 0;
+    const net = Math.round(lineNet(it) * (1 - header / 10000));
+    sums[it.item_type as (typeof PRICED)[number]] += net;
+    sums.net += net;
+    sums.vat += Math.round((net * it.vat_rate_bp) / 10000);
+  }
+  return sums;
+}
+
 export async function orderRoutes(app: FastifyInstance) {
+  // Auftragsliste mit Netto, Bearbeiter und Status-Kennzeichen (Packschein, Faktura)
   app.get("/api/orders", async (req) => {
-    const { status, customer_id } = req.query as { status?: string; customer_id?: string };
+    const { status, customer_id, owner_id, q } = req.query as { status?: string; customer_id?: string; owner_id?: string; q?: string };
     const { rows } = await pool.query(
-      `SELECT o.*, coalesce(c.company, c.last_name) AS customer_name
-       FROM orders o JOIN customers c ON c.id=o.customer_id
-       WHERE ($1::text IS NULL OR o.status = ANY(string_to_array($1, ','))) AND ($2::int IS NULL OR o.customer_id=$2)
-       ORDER BY o.start_at DESC LIMIT 500`, [status ?? null, customer_id ? Number(customer_id) : null]);
+      `SELECT o.*, coalesce(c.company, trim(coalesce(c.first_name,'')||' '||coalesce(c.last_name,''))) AS customer_name,
+              u.initials AS owner_initials, u.name AS owner_name,
+              (SELECT count(*) FROM packing_notes p WHERE p.order_id=o.id)::int AS packing_notes,
+              (SELECT bool_and(p.status='returned') FROM packing_notes p WHERE p.order_id=o.id) AS all_returned,
+              (SELECT count(*) FROM invoice_orders io JOIN invoices i ON i.id=io.invoice_id
+                 WHERE io.order_id=o.id AND i.status<>'cancelled' AND i.kind<>'credit_note')::int AS invoices,
+              coalesce((SELECT sum(round(oi.quantity * oi.unit_price * oi.billed_days_milli / 1000.0 * (1 - oi.discount_bp / 10000.0)
+                         * (1 - CASE oi.item_type WHEN 'rental' THEN o.discount_bp WHEN 'sale' THEN o.sale_discount_bp ELSE 0 END / 10000.0)))
+                        FROM order_items oi WHERE oi.order_id=o.id AND NOT oi.is_component
+                          AND oi.item_type IN ('rental','sale','service','transport')),0)::int AS net
+       FROM orders o JOIN customers c ON c.id=o.customer_id LEFT JOIN users u ON u.id=o.owner_id
+       WHERE o.mandant_id=$5
+         AND ($1::text IS NULL OR o.status = ANY(string_to_array($1, ',')))
+         AND ($2::int IS NULL OR o.customer_id=$2)
+         AND ($3::int IS NULL OR o.owner_id=$3)
+         AND ($4::text IS NULL OR o.number ILIKE '%'||$4||'%' OR o.title ILIKE '%'||$4||'%' OR c.company ILIKE '%'||$4||'%'
+              OR c.last_name ILIKE '%'||$4||'%' OR o.venue ILIKE '%'||$4||'%')
+       ORDER BY o.number DESC LIMIT 1000`,
+      [status || null, customer_id ? Number(customer_id) : null, owner_id ? Number(owner_id) : null, q || null, sessionOf(req).mandant_id]);
     return rows;
   });
 
   app.get("/api/orders/:id", async (req, reply) => {
     const id = Number((req.params as { id: string }).id);
     const o = (await pool.query(`SELECT * FROM orders WHERE id=$1`, [id])).rows[0];
-    if (!o) return reply.code(404).send({ error: "Auftrag nicht gefunden" });
-    o.items = (await pool.query(`SELECT * FROM order_items WHERE order_id=$1 ORDER BY position`, [id])).rows;
+    if (!o) return reply.code(404).send({ error: "Vorgang nicht gefunden" });
+    o.items = (await pool.query(
+      `SELECT oi.*, a.number AS article_number, a.weight_g FROM order_items oi LEFT JOIN articles a ON a.id=oi.article_id
+       WHERE oi.order_id=$1 ORDER BY oi.position`, [id])).rows;
+    o.sums = orderSums(o, o.items);
     o.packing_notes = (await pool.query(`SELECT * FROM packing_notes WHERE order_id=$1 ORDER BY id`, [id])).rows;
     o.invoices = (await pool.query(
       `SELECT i.id, i.number, i.kind, i.status, i.total_gross FROM invoices i JOIN invoice_orders io ON io.invoice_id=i.id
        WHERE io.order_id=$1 ORDER BY i.id`, [id])).rows;
+    o.created_by_name = o.created_by ? (await pool.query(`SELECT name FROM users WHERE id=$1`, [o.created_by])).rows[0]?.name : null;
     return o;
   });
 
@@ -123,40 +187,54 @@ export async function orderRoutes(app: FastifyInstance) {
 
   app.post("/api/orders", async (req) => {
     const d = Order.parse(req.body);
+    const s = sessionOf(req);
     return tx(async (c) => {
       // Ohne explizite Rechnungsadresse: Standard-Rechnungsadresse des Kunden
-      const billingId = d.billing_address_id ?? (await c.query(
+      d.billing_address_id ??= (await c.query(
         `SELECT id FROM billing_addresses WHERE customer_id=$1 AND is_default`, [d.customer_id])).rows[0]?.id ?? null;
+      d.owner_id ??= s.user_id;
       const number = await nextNumber(c, "order");
       const o = (await c.query(
-        `INSERT INTO orders (number, kind, status, customer_id, contact_id, billing_address_id, title, venue, start_at, end_at, discount_bp, notes,
-                             dispo_start, dispo_end, billed_days_override_milli, delivery_address, offer_valid_until,
-                             setup_at, teardown_at, delivery_kind, location_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21) RETURNING *`,
-        [number, d.kind, d.status, d.customer_id, d.contact_id ?? null, billingId, d.title ?? null, d.venue ?? null,
-         d.start_at, d.end_at, d.discount_bp, d.notes ?? null, ...extra(d)])).rows[0];
+        `INSERT INTO orders (number, mandant_id, created_by, ${headCols.join(",")})
+         VALUES ($1,$2,$3,${headCols.map((_, i) => `$${i + 4}`).join(",")}) RETURNING *`,
+        [number, s.mandant_id, s.user_id, ...headValues(d)])).rows[0];
       await insertItems(c, o.id, d);
       return o;
     });
   });
 
-  // Offerte / Auftrag bearbeiten (Positionen werden ersetzt)
+  // Angebot / Auftrag bearbeiten (Positionen werden ersetzt)
   app.put("/api/orders/:id", async (req, reply) => {
     const id = Number((req.params as { id: string }).id);
     const d = Order.parse(req.body);
     return tx(async (c) => {
       const cur = (await c.query(`SELECT status FROM orders WHERE id=$1 FOR UPDATE`, [id])).rows[0];
-      if (!cur) return reply.code(404).send({ error: "Auftrag nicht gefunden" });
+      if (!cur) return reply.code(404).send({ error: "Vorgang nicht gefunden" });
       if (cur.status === "invoiced") return reply.code(409).send({ error: "Verrechnete Aufträge können nicht mehr geändert werden" });
       const o = (await c.query(
-        `UPDATE orders SET kind=$2, status=$3, customer_id=$4, contact_id=$5, billing_address_id=$6, title=$7, venue=$8,
-                start_at=$9, end_at=$10, discount_bp=$11, notes=$12, dispo_start=$13, dispo_end=$14,
-                billed_days_override_milli=$15, delivery_address=$16, offer_valid_until=$17,
-                setup_at=$18, teardown_at=$19, delivery_kind=$20, location_id=$21 WHERE id=$1 RETURNING *`,
-        [id, d.kind, d.status, d.customer_id, d.contact_id ?? null, d.billing_address_id ?? null, d.title ?? null,
-         d.venue ?? null, d.start_at, d.end_at, d.discount_bp, d.notes ?? null, ...extra(d)])).rows[0];
+        `UPDATE orders SET ${headCols.map((k, i) => `${k}=$${i + 2}`).join(",")} WHERE id=$1 RETURNING *`,
+        [id, ...headValues(d)])).rows[0];
       await c.query(`DELETE FROM order_items WHERE order_id=$1`, [id]);
       await insertItems(c, id, d);
+      return o;
+    });
+  });
+
+  // Vorgang duplizieren (als neues Angebot)
+  app.post("/api/orders/:id/duplicate", async (req) => {
+    const id = Number((req.params as { id: string }).id);
+    const s = sessionOf(req);
+    return tx(async (c) => {
+      const number = await nextNumber(c, "order");
+      const o = (await c.query(
+        `INSERT INTO orders (number, mandant_id, created_by, ${headCols.join(",")})
+         SELECT $2, $3, $4, ${headCols.map((k) => (k === "status" ? `'quote'` : k === "finished" ? "false" : k === "owner_id" ? "$4" : k)).join(",")}
+         FROM orders WHERE id=$1 RETURNING *`, [id, number, s.mandant_id, s.user_id])).rows[0];
+      await c.query(
+        `INSERT INTO order_items (order_id, position, item_type, article_id, text, quantity, spare_quantity, unit_price, hours,
+                                  billed_days_milli, discount_bp, vat_rate_bp, is_component)
+         SELECT $2, position, item_type, article_id, text, quantity, spare_quantity, unit_price, hours, billed_days_milli, discount_bp,
+                vat_rate_bp, is_component FROM order_items WHERE order_id=$1 ORDER BY position`, [id, o.id]);
       return o;
     });
   });
@@ -170,9 +248,9 @@ export async function orderRoutes(app: FastifyInstance) {
          SELECT a.id, a.number, a.name,
                 CASE WHEN a.tracking='bulk' THEN a.bulk_quantity
                 ELSE (SELECT count(*) FROM devices d WHERE d.article_id=a.id AND d.status IN ('available','out')) END::int AS total
-         FROM articles a WHERE a.active AND a.kind='rental')
+         FROM articles a WHERE a.active AND a.is_rental AND a.dispo_control)
        SELECT s.id AS article_id, s.number, s.name, s.total, d.day,
-              coalesce(sum(oi.quantity) FILTER (WHERE o.status IN ('confirmed','out','invoiced')),0)::int AS booked,
+              coalesce(sum(oi.quantity + oi.spare_quantity) FILTER (WHERE o.status IN ('confirmed','out','invoiced')),0)::int AS booked,
               coalesce(sum(oi.quantity) FILTER (WHERE o.status='quote'),0)::int AS quoted
        FROM stock s CROSS JOIN days d
        LEFT JOIN order_items oi ON oi.article_id=s.id
@@ -182,19 +260,32 @@ export async function orderRoutes(app: FastifyInstance) {
        ORDER BY s.name, d.day`, [from, to])).rows;
   });
 
-  // Konfliktliste: Artikel, die in einem bestätigten Auftrag überbucht sind
+  // Konfliktliste: Artikel, die in einem Vorgang überbucht sind
   app.get("/api/dispo/conflicts", async () =>
     (await pool.query(
       `SELECT o.id AS order_id, o.number, o.title, o.dispo_start AS start_at, o.dispo_end AS end_at, a.id AS article_id, a.name,
               oi.quantity,
               (CASE WHEN a.tracking='bulk' THEN a.bulk_quantity
                ELSE (SELECT count(*) FROM devices d WHERE d.article_id=a.id AND d.status IN ('available','out')) END)::int AS total,
-              (SELECT coalesce(sum(oi2.quantity),0) FROM order_items oi2 JOIN orders o2 ON o2.id=oi2.order_id
+              (SELECT coalesce(sum(oi2.quantity + oi2.spare_quantity),0) FROM order_items oi2 JOIN orders o2 ON o2.id=oi2.order_id
                WHERE oi2.article_id=a.id AND o2.status IN ('confirmed','out','invoiced')
                  AND tstzrange(o2.dispo_start,o2.dispo_end) && tstzrange(o.dispo_start,o.dispo_end))::int AS booked
        FROM orders o JOIN order_items oi ON oi.order_id=o.id JOIN articles a ON a.id=oi.article_id
-       WHERE o.status IN ('quote','confirmed','out','invoiced') AND o.dispo_end > now() - interval '1 day'
-       ORDER BY o.start_at`)).rows.filter((r) => r.booked > r.total));
+       WHERE o.status IN ('quote','confirmed','out','invoiced') AND o.dispo_end > now() - interval '1 day' AND a.dispo_control
+       ORDER BY o.dispo_start`)).rows.filter((r) => r.booked > r.total));
+
+  // TeamAgenda: Vorgänge im Zeitraum mit Dispo- und Eventzeit
+  app.get("/api/agenda", async (req) => {
+    const { from, to } = z.object({ from: z.string(), to: z.string() }).parse(req.query);
+    return (await pool.query(
+      `SELECT o.id, o.number, o.status, o.title, o.start_at, o.end_at, o.dispo_start, o.dispo_end, o.setup_at, o.teardown_at,
+              coalesce(c.company, trim(coalesce(c.first_name,'')||' '||coalesce(c.last_name,''))) AS customer_name,
+              u.initials AS owner_initials, u.color AS owner_color
+       FROM orders o JOIN customers c ON c.id=o.customer_id LEFT JOIN users u ON u.id=o.owner_id
+       WHERE o.mandant_id=$3 AND o.status <> 'cancelled'
+         AND tstzrange(o.dispo_start, o.dispo_end) && tstzrange($1::timestamptz, $2::timestamptz)
+       ORDER BY o.dispo_start`, [from, to, sessionOf(req).mandant_id])).rows;
+  });
 
   app.patch("/api/orders/:id/status", async (req) => {
     const id = Number((req.params as { id: string }).id);

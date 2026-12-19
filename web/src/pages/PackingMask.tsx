@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { api, fmtDateTime, packingStatus } from '../api'
+import Win from '../components/Win'
 import Scanner from '../components/Scanner'
 import { MaskFooter } from '../components/ui'
 
@@ -28,9 +29,9 @@ export default function PackingMask() {
   }
 
   return (
-    <>
+    <Win title={`Packschein ${p.number}`} wide>
       <div className="maskhead">
-        <h1>Packschein {p.number}</h1>
+        
         <span className="badge">{packingStatus[p.status]}</span>
         <span className="muted">Auftrag <Link to={`/auftraege/${p.order_id}`}>{p.order_number}</Link> · {p.customer_name} · {p.title}</span>
       </div>
@@ -78,6 +79,6 @@ export default function PackingMask() {
         <button onClick={() => print()}>Packschein drucken</button>
         <button onClick={() => nav(-1)}>Schliessen</button>
       </MaskFooter>
-    </>
+    </Win>
   )
 }

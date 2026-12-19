@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { api, chf, customerName, fmtDate, invoiceKind, invoiceStatus } from '../api'
+import Win from '../components/Win'
 
 const lastMonth = () => { const d = new Date(); d.setDate(0); return d.toISOString().slice(0, 7) }
 
@@ -36,9 +37,9 @@ export default function Invoices() {
   }
 
   return (
-    <>
+    <Win title={'Rechnungsausgangsbuch'} wide>
       <div className="listhead">
-        <h1>Rechnungsausgangsbuch</h1>
+        
         <button onClick={() => { setMode('collective'); setCustomerId(null) }}>Sammelrechnung</button>
         <button onClick={() => { setMode('monthly'); setCustomerId(null) }}>Monatsabrechnung</button>
         <span className="spacer" />
@@ -106,6 +107,6 @@ export default function Invoices() {
           ))}
         </tbody>
       </table>
-    </>
+    </Win>
   )
 }

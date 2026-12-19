@@ -1,12 +1,22 @@
 // Legt Demodaten über die API an: node scripts/demo-daten.mjs [http://localhost:3000]
+// Bei leerer Datenbank wird ein Admin "Demo Admin" mit Passwort "demo1234" angelegt.
 const base = (process.argv[2] ?? 'http://localhost:3000') + '/api'
+let cookie = ''
 async function api(path, body, method = body ? 'POST' : 'GET') {
-  const r = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined })
+  const r = await fetch(base + path, { method, headers: { 'content-type': 'application/json', cookie }, body: body ? JSON.stringify(body) : undefined })
+  const set = r.headers.get('set-cookie')
+  if (set) cookie = set.split(';')[0]
   const d = await r.json()
   if (!r.ok) throw new Error(`${path}: ${d.error}`)
   return d
 }
 const day = (offset, h = 8) => { const d = new Date(); d.setDate(d.getDate() + offset); d.setHours(h, 0, 0, 0); return d.toISOString() }
+
+if ((await api('/auth/setup-needed')).needed)
+  await api('/auth/setup', { name: 'Demo Admin', email: 'admin@example.invalid', password: 'demo1234', mandant_name: 'Demo Eventtechnik' })
+const admin = (await api('/auth/users')).find((u) => u.name === 'Demo Admin')
+await api('/auth/login', { user_id: admin.id, password: 'demo1234' })
+await api('/users', { name: 'Lager Team', email: 'lager@example.invalid', role: 'lager', password: 'demo1234' })
 
 const licht = await api('/categories', { name: 'Licht' })
 const ton = await api('/categories', { name: 'Ton' })
@@ -35,7 +45,9 @@ await api(`/articles/${box.id}/components`, [{ component_id: stativ.id, quantity
 await api(`/articles/${spot.id}/components`, [{ component_id: strom.id, quantity: 1, kind: 'fixed' }], 'PUT')
 
 const a1 = await api('/orders', { customer_id: kunde.id, status: 'confirmed', title: 'Firmenjubiläum', location_id: loc.id, venue: 'Kongresshaus Seeblick',
-  start_at: day(3), end_at: day(5), dispo_start: day(2, 14), dispo_end: day(6, 12), items: [{ article_id: spot.id, quantity: 6 }, { article_id: box.id, quantity: 4 }, { text: 'Transport & Aufbau', unit_price: 45000 }] })
+  start_at: day(3), end_at: day(5), dispo_start: day(2, 14), dispo_end: day(6, 12), items: [{ item_type: 'chapter', text: 'Lichttechnik' }, { article_id: spot.id, quantity: 6 }, { item_type: 'chapter', text: 'Audiotechnik' },
+    { article_id: box.id, quantity: 4, spare_quantity: 1 }, { item_type: 'chapter', text: 'Dienstleistung' },
+    { item_type: 'service', text: 'Techniker Auf- und Abbau', quantity: 2, unit_price: 47500 }, { item_type: 'transport', text: 'Transport Lieferwagen', unit_price: 12000 }] })
 await api('/orders', { customer_id: kunde2.id, status: 'quote', title: 'Jahreskonzert', start_at: day(10), end_at: day(11), items: [{ article_id: box.id, quantity: 4 }, { article_id: mh.id, quantity: 4 }] })
 await api('/orders', { customer_id: kunde.id, status: 'confirmed', title: 'Messestand', start_at: day(4), end_at: day(6), items: [{ article_id: spot.id, quantity: 4 }] })
 const alt = await api('/orders', { customer_id: kunde2.id, status: 'confirmed', title: 'Frühlingsfest', start_at: day(-20), end_at: day(-18), items: [{ article_id: box.id, quantity: 2 }, { article_id: xlr.id, quantity: 6 }] })

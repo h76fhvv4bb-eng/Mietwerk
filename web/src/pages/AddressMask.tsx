@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { addressKind, api, chf, fmtDate, invoiceKind, invoiceStatus, orderStatus } from '../api'
+import Win from '../components/Win'
 import { Field, MaskFooter, Tabs, pick } from '../components/ui'
 
 const keys = ['kind', 'matchcode', 'salutation', 'company', 'first_name', 'last_name', 'address_extra', 'street', 'zip', 'city', 'country',
@@ -52,7 +53,7 @@ export default function AddressMask() {
   const open = c.invoices.filter((i: any) => i.status === 'issued').reduce((s: number, i: any) => s + i.total_gross - i.paid, 0)
 
   return (
-    <>
+    <Win title={isNew ? 'Neue Adresse' : `Adresse ${c.number}`} wide>
       <div className="maskhead">
         <h1>{isNew ? 'Neue Adresse' : `${c.number} · ${c.company || [c.first_name, c.last_name].filter(Boolean).join(' ')}`}</h1>
         <span className="badge">{addressKind[c.kind]}</span>
@@ -167,6 +168,6 @@ export default function AddressMask() {
         <button className="primary" onClick={save}>Speichern</button>
         <button onClick={() => nav(-1)}>Schliessen</button>
       </MaskFooter>
-    </>
+    </Win>
   )
 }

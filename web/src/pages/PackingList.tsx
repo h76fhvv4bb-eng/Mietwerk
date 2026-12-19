@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api, fmtDate, packingStatus } from '../api'
+import Win from '../components/Win'
 
 export default function PackingList() {
   const [rows, setRows] = useState<any[]>([])
@@ -10,9 +11,9 @@ export default function PackingList() {
   const shown = rows.filter((p) => filter === 'all' || (filter === 'active' ? ['open', 'packed', 'out'].includes(p.status) : p.status === filter))
 
   return (
-    <>
+    <Win title={'Packscheinliste'} wide>
       <div className="listhead">
-        <h1>Packscheinliste</h1>
+        
         <select value={filter} onChange={(e) => setFilter(e.target.value)}>
           <option value="active">Offen & ausgebucht</option><option value="all">Alle</option>
           {Object.entries(packingStatus).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
@@ -32,6 +33,6 @@ export default function PackingList() {
           {shown.length === 0 && <tr><td colSpan={7} className="muted">Keine Packscheine.</td></tr>}
         </tbody>
       </table>
-    </>
+    </Win>
   )
 }

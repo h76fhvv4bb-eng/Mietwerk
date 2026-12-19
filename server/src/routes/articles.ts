@@ -28,6 +28,23 @@ const Article = z.object({
   check_interval_months: z.number().int().nullish(),
   description: z.string().nullish(),
   active: z.boolean().default(true),
+  matchcode: z.string().nullish(),
+  unit: z.string().nullish(),
+  is_rental: z.boolean().default(true),
+  is_sale: z.boolean().default(false),
+  is_inventory: z.boolean().default(false),
+  dispo_control: z.boolean().default(true),
+  flat_price: z.number().int().nullish(),
+  deposit: z.number().int().nullish(),
+  long_text: z.string().nullish(),
+  tech_details: z.string().nullish(),
+  scope_of_delivery: z.string().nullish(),
+  pack_info: z.string().nullish(),
+  manufacturer_no: z.string().nullish(),
+  only_as_material: z.boolean().default(false),
+  checkout_serial_only: z.boolean().default(false),
+  factor_table_id: z.number().int().nullish(),
+  sale_stock: z.number().int().min(0).default(0),
 });
 const cols = Object.keys(Article.shape);
 
@@ -59,15 +76,32 @@ const idOf = (req: { params: unknown }) => Number((req.params as { id: string })
 const qrPayload = (type: "a" | "d", token: string) => `MW:${type}:${token}`;
 
 export async function articleRoutes(app: FastifyInstance) {
+  // Artikelliste und Artikelsuche: q = Schnellsuche, übrige Parameter = Felder der Artikelsuche
   app.get("/api/articles", async (req) => {
-    const { q = "", category_id } = req.query as { q?: string; category_id?: string };
+    const f = z.object({
+      q: z.string().default(""), category_id: z.coerce.number().int().optional(), kind: z.string().optional(),
+      name: z.string().optional(), number: z.string().optional(), inventory_no: z.string().optional(), serial: z.string().optional(),
+      supplier_id: z.coerce.number().int().optional(), manufacturer: z.string().optional(),
+    }).parse(req.query);
+    const like = (v?: string) => (v ? `%${v}%` : null);
     return (await pool.query(
       `SELECT a.*, c.name AS category,
-              (SELECT count(*) FROM devices d WHERE d.article_id=a.id AND d.status NOT IN ('retired','lost'))::int AS device_count
+              (SELECT count(*) FROM devices d WHERE d.article_id=a.id AND d.status NOT IN ('retired','lost'))::int AS device_count,
+              (SELECT min(d.inventory_no) FROM devices d WHERE d.article_id=a.id) AS first_inventory_no
        FROM articles a LEFT JOIN categories c ON c.id=a.category_id
-       WHERE ($1 = '' OR a.number ILIKE '%'||$1||'%' OR a.name ILIKE '%'||$1||'%' OR a.ean = $1)
-         AND ($2::int IS NULL OR a.category_id = $2)
-       ORDER BY a.name LIMIT 1000`, [q, category_id ? Number(category_id) : null])).rows;
+       WHERE ($1 = '' OR a.number ILIKE '%'||$1||'%' OR a.name ILIKE '%'||$1||'%' OR a.ean = $1 OR a.matchcode ILIKE '%'||$1||'%'
+              OR EXISTS (SELECT 1 FROM devices d WHERE d.article_id=a.id AND (d.inventory_no ILIKE $1 OR d.serial_number ILIKE $1)))
+         AND ($2::int IS NULL OR a.category_id = $2 OR a.category_id IN (SELECT id FROM categories WHERE parent_id=$2))
+         AND ($3::text IS NULL OR a.kind = $3)
+         AND ($4::text IS NULL OR a.name ILIKE $4 OR a.short_name ILIKE $4)
+         AND ($5::text IS NULL OR a.number ILIKE $5)
+         AND ($6::text IS NULL OR EXISTS (SELECT 1 FROM devices d WHERE d.article_id=a.id AND d.inventory_no ILIKE $6))
+         AND ($7::text IS NULL OR EXISTS (SELECT 1 FROM devices d WHERE d.article_id=a.id AND d.serial_number ILIKE $7))
+         AND ($8::int IS NULL OR EXISTS (SELECT 1 FROM article_suppliers s WHERE s.article_id=a.id AND s.supplier_id=$8))
+         AND ($9::text IS NULL OR a.manufacturer ILIKE $9)
+       ORDER BY a.name LIMIT 1000`,
+      [f.q, f.category_id ?? null, f.kind || null, like(f.name), like(f.number), like(f.inventory_no), like(f.serial),
+       f.supplier_id ?? null, like(f.manufacturer)])).rows;
   });
 
   app.get("/api/articles/:id", async (req, reply) => {
@@ -78,6 +112,9 @@ export async function articleRoutes(app: FastifyInstance) {
     a.components = (await pool.query(
       `SELECT ac.*, a.number, a.name FROM article_components ac JOIN articles a ON a.id=ac.component_id
        WHERE ac.article_id=$1 ORDER BY ac.kind, a.name`, [id])).rows;
+    a.suppliers = (await pool.query(
+      `SELECT s.*, c.number AS supplier_no, coalesce(c.company, c.last_name) AS supplier_name
+       FROM article_suppliers s JOIN customers c ON c.id=s.supplier_id WHERE s.article_id=$1 ORDER BY s.preferred DESC, c.company`, [id])).rows;
     // Artikelhistorie: Aufträge mit diesem Artikel
     a.history = (await pool.query(
       `SELECT o.id, o.number, o.status, o.title, o.start_at, o.end_at, sum(oi.quantity)::int AS quantity,
@@ -122,6 +159,40 @@ export async function articleRoutes(app: FastifyInstance) {
         await c.query(`INSERT INTO article_components VALUES ($1,$2,$3,$4)`, [articleId, k.component_id, k.quantity, k.kind]);
       return { ok: true };
     });
+  });
+
+  // Lieferanten eines Artikels komplett ersetzen
+  app.put("/api/articles/:id/suppliers", async (req) => {
+    const articleId = idOf(req);
+    const list = z.array(z.object({
+      supplier_id: z.number().int(), supplier_number: z.string().nullish(), purchase_price: z.number().int().nullish(), preferred: z.boolean().default(false),
+    })).parse(req.body);
+    return tx(async (c) => {
+      await c.query(`DELETE FROM article_suppliers WHERE article_id=$1`, [articleId]);
+      for (const s of list)
+        await c.query(`INSERT INTO article_suppliers VALUES ($1,$2,$3,$4,$5)`, [articleId, s.supplier_id, s.supplier_number ?? null, s.purchase_price ?? null, s.preferred]);
+      return { ok: true };
+    });
+  });
+
+  // Faktorenstaffeln (Berechnungsfaktor je Miettage)
+  app.get("/api/factor-tables", async () =>
+    (await pool.query(
+      `SELECT t.id, t.name, coalesce(json_agg(json_build_object('days', r.days, 'factor_milli', r.factor_milli) ORDER BY r.days)
+              FILTER (WHERE r.days IS NOT NULL), '[]') AS rows
+       FROM factor_tables t LEFT JOIN factor_table_rows r ON r.table_id=t.id GROUP BY t.id ORDER BY t.name`)).rows);
+  app.put("/api/factor-tables/:id", async (req) => {
+    const id = idOf(req);
+    const rows = z.array(z.object({ days: z.number().int().min(1), factor_milli: z.number().int().min(0) })).parse(req.body);
+    return tx(async (c) => {
+      await c.query(`DELETE FROM factor_table_rows WHERE table_id=$1`, [id]);
+      for (const r of rows) await c.query(`INSERT INTO factor_table_rows VALUES ($1,$2,$3)`, [id, r.days, r.factor_milli]);
+      return { ok: true };
+    });
+  });
+  app.post("/api/factor-tables", async (req) => {
+    const d = z.object({ name: z.string().min(1) }).parse(req.body);
+    return (await pool.query(`INSERT INTO factor_tables (name) VALUES ($1) RETURNING *`, [d.name])).rows[0];
   });
 
   // Warengruppen

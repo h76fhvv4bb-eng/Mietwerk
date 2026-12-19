@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { api, chf } from '../api'
+import Win from '../components/Win'
 
 const views: Record<string, string> = { articles: 'Artikel-Umsatz', customers: 'Kunden-Umsatz', monthly: 'Faktura-Umsatz' }
 
@@ -16,9 +17,9 @@ export default function Stats() {
   const max = Math.max(1, ...rows.map((r) => Math.abs(r.revenue)))
 
   return (
-    <>
+    <Win title={views[t]} wide>
       <div className="listhead">
-        <h1>{views[t]}</h1>
+        
         <select value={t} onChange={(e) => setParams({ t: e.target.value })}>{Object.entries(views).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select>
         <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} /> bis <input type="date" value={to} onChange={(e) => setTo(e.target.value)} />
         <span className="spacer" /><b>Total netto CHF {chf(total)}</b>
@@ -40,6 +41,6 @@ export default function Stats() {
           {rows.length === 0 && <tr><td colSpan={5} className="muted">Keine Umsätze im Zeitraum (nur ausgestellte Rechnungen zählen).</td></tr>}
         </tbody>
       </table>
-    </>
+    </Win>
   )
 }
