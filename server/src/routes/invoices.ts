@@ -1,0 +1,121 @@
+import type { FastifyInstance } from "fastify";
+import type pg from "pg";
+import { z } from "zod";
+import { pool, nextNumber, tx } from "../db/pool.js";
+import { lineNet, totals, monthRange } from "../billing.js";
+
+/** Erstellt eine Rechnung über einen oder mehrere Aufträge desselben Kunden. */
+async function createInvoice(
+  c: pg.PoolClient,
+  kind: "single" | "collective" | "monthly",
+  orderIds: number[],
+  opts: { billing_address_id?: number | null; period?: { from: string; to: string } } = {},
+) {
+  if (orderIds.length === 0) throw Object.assign(new Error("Keine abrechenbaren Aufträge gefunden"), { statusCode: 400 });
+  const orders = (await c.query(
+    `SELECT * FROM orders WHERE id = ANY($1) ORDER BY start_at FOR UPDATE`, [orderIds])).rows;
+  if (orders.length !== orderIds.length) throw Object.assign(new Error("Auftrag nicht gefunden"), { statusCode: 404 });
+  const customerIds = new Set(orders.map((o) => o.customer_id));
+  if (customerIds.size > 1) throw Object.assign(new Error("Alle Aufträge müssen zum selben Kunden gehören"), { statusCode: 400 });
+  const already = (await c.query(
+    `SELECT io.order_id FROM invoice_orders io JOIN invoices i ON i.id=io.invoice_id
+     WHERE io.order_id = ANY($1) AND i.status <> 'cancelled' AND i.kind <> 'credit_note'`, [orderIds])).rows;
+  if (already.length) throw Object.assign(new Error("Mindestens ein Auftrag ist bereits abgerechnet"), { statusCode: 409 });
+
+  const customer = (await c.query(`SELECT * FROM customers WHERE id=$1`, [orders[0].customer_id])).rows[0];
+  // Rechnungsadresse: explizit > vom Auftrag > Standard > Kundenadresse
+  const billingId = opts.billing_address_id ?? orders[0].billing_address_id ??
+    (await c.query(`SELECT id FROM billing_addresses WHERE customer_id=$1 AND is_default`, [customer.id])).rows[0]?.id ?? null;
+  const ba = billingId ? (await c.query(`SELECT * FROM billing_addresses WHERE id=$1`, [billingId])).rows[0] : null;
+  const snapshot = ba
+    ? { company: ba.company ?? customer.company, attention: ba.attention, street: ba.street, zip: ba.zip, city: ba.city, country: ba.country, reference: ba.reference }
+    : { company: customer.company, attention: [customer.first_name, customer.last_name].filter(Boolean).join(" "), street: customer.street, zip: customer.zip, city: customer.city, country: customer.country };
+
+  const number = await nextNumber(c, "invoice");
+  const inv = (await c.query(
+    `INSERT INTO invoices (number, kind, customer_id, billing_address_id, address_snapshot, period_from, period_to, due_date)
+     VALUES ($1,$2,$3,$4,$5,$6,$7, current_date + $8::int) RETURNING *`,
+    [number, kind, customer.id, billingId, snapshot, opts.period?.from ?? null, opts.period?.to ?? null, customer.payment_days])).rows[0];
+
+  const all: Parameters<typeof totals>[0] = [];
+  let pos = 1;
+  for (const o of orders) {
+    await c.query(`INSERT INTO invoice_orders VALUES ($1,$2)`, [inv.id, o.id]);
+    const items = (await c.query(`SELECT * FROM order_items WHERE order_id=$1 ORDER BY position`, [o.id])).rows;
+    for (const it of items) {
+      // Auftragsrabatt wird in den Positionsrabatt eingerechnet
+      const discount = 10000 - Math.round(((10000 - it.discount_bp) * (10000 - o.discount_bp)) / 10000);
+      const line = { ...it, discount_bp: discount };
+      await c.query(
+        `INSERT INTO invoice_items (invoice_id, order_id, position, text, quantity, unit_price, billed_days_milli, discount_bp, vat_rate_bp, line_net)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+        [inv.id, o.id, pos++, it.text, it.quantity, it.unit_price, it.billed_days_milli, discount, it.vat_rate_bp, lineNet(line)]);
+      all.push(line);
+    }
+    await c.query(`UPDATE orders SET status='invoiced' WHERE id=$1`, [o.id]);
+  }
+  const t = totals(all, customer.discount_bp);
+  return (await c.query(
+    `UPDATE invoices SET total_net=$2, total_vat=$3, total_gross=$4 WHERE id=$1 RETURNING *`,
+    [inv.id, t.net, t.vat, t.gross])).rows[0];
+}
+
+export async function invoiceRoutes(app: FastifyInstance) {
+  app.get("/api/invoices", async () =>
+    (await pool.query(
+      `SELECT i.*, coalesce(c.company, c.last_name) AS customer_name,
+              (SELECT array_agg(o.number) FROM invoice_orders io JOIN orders o ON o.id=io.order_id WHERE io.invoice_id=i.id) AS order_numbers
+       FROM invoices i JOIN customers c ON c.id=i.customer_id ORDER BY i.id DESC LIMIT 500`)).rows);
+
+  app.get("/api/invoices/:id", async (req, reply) => {
+    const id = Number((req.params as { id: string }).id);
+    const inv = (await pool.query(`SELECT * FROM invoices WHERE id=$1`, [id])).rows[0];
+    if (!inv) return reply.code(404).send({ error: "Rechnung nicht gefunden" });
+    inv.items = (await pool.query(`SELECT * FROM invoice_items WHERE invoice_id=$1 ORDER BY position`, [id])).rows;
+    return inv;
+  });
+
+  // Einzelrechnung aus einem Auftrag
+  app.post("/api/invoices/from-order/:orderId", async (req) => {
+    const orderId = Number((req.params as { orderId: string }).orderId);
+    const { billing_address_id } = z.object({ billing_address_id: z.number().int().nullish() }).parse(req.body ?? {});
+    return tx((c) => createInvoice(c, "single", [orderId], { billing_address_id }));
+  });
+
+  // Sammelrechnung über frei gewählte Aufträge eines Kunden
+  app.post("/api/invoices/collective", async (req) => {
+    const d = z.object({ order_ids: z.array(z.number().int()).min(1), billing_address_id: z.number().int().nullish() }).parse(req.body);
+    return tx((c) => createInvoice(c, "collective", d.order_ids, { billing_address_id: d.billing_address_id }));
+  });
+
+  // Vorschau: welche Aufträge würde die Monatsabrechnung umfassen?
+  app.get("/api/invoices/monthly/preview", async (req) => {
+    const { month, customer_id } = z.object({ month: z.string(), customer_id: z.coerce.number().int().optional() }).parse(req.query);
+    const p = monthRange(month);
+    return (await pool.query(monthlySql, [p.from, p.to, customer_id ?? null])).rows;
+  });
+
+  // Monatsabrechnung: je Kunde (mit Abrechnungsart "monatlich" oder explizit gewählt) eine Rechnung
+  app.post("/api/invoices/monthly", async (req) => {
+    const d = z.object({ month: z.string(), customer_id: z.number().int().optional() }).parse(req.body);
+    const p = monthRange(d.month);
+    const rows = (await pool.query(monthlySql, [p.from, p.to, d.customer_id ?? null])).rows;
+    const byCustomer = new Map<number, number[]>();
+    for (const r of rows) byCustomer.set(r.customer_id, [...(byCustomer.get(r.customer_id) ?? []), r.id]);
+    const created = [];
+    for (const ids of byCustomer.values()) created.push(await tx((c) => createInvoice(c, "monthly", ids, { period: p })));
+    return created;
+  });
+}
+
+// Abrechenbar: Auftragsende im Monat, zurückgegeben/bestätigt, noch nicht verrechnet.
+// Ohne Kundenfilter nur Kunden mit Abrechnungsart "monatlich".
+const monthlySql = `
+  SELECT o.id, o.number, o.customer_id, o.title, o.start_at, o.end_at, coalesce(c.company, c.last_name) AS customer_name
+  FROM orders o JOIN customers c ON c.id=o.customer_id
+  WHERE o.status IN ('confirmed','out','returned')
+    AND o.end_at::date BETWEEN $1::date AND $2::date
+    AND (($3::int IS NULL AND c.billing_mode='monthly') OR o.customer_id=$3)
+    AND NOT EXISTS (SELECT 1 FROM invoice_orders io JOIN invoices i ON i.id=io.invoice_id
+                    WHERE io.order_id=o.id AND i.status<>'cancelled' AND i.kind<>'credit_note')
+  ORDER BY c.id, o.end_at`;

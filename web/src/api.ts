@@ -1,0 +1,31 @@
+export async function api<T = any>(path: string, opts: { method?: string; body?: unknown } = {}): Promise<T> {
+  const res = await fetch(`/api${path}`, {
+    method: opts.method ?? (opts.body ? 'POST' : 'GET'),
+    headers: opts.body ? { 'content-type': 'application/json' } : undefined,
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error ?? `Fehler ${res.status}`)
+  return data
+}
+
+/** Rappen -> "1'234.50" */
+export const chf = (rappen: number) =>
+  (rappen / 100).toLocaleString('de-CH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+
+/** "45.50" -> 4550 */
+export const toRappen = (s: string) => Math.round(parseFloat(s.replace(/'/g, '').replace(',', '.')) * 100) || 0
+
+export const fmtDate = (iso: string) => new Date(iso).toLocaleDateString('de-CH')
+export const fmtDateTime = (iso: string) =>
+  new Date(iso).toLocaleString('de-CH', { dateStyle: 'short', timeStyle: 'short' })
+
+export const customerName = (c: { company?: string | null; first_name?: string | null; last_name?: string | null }) =>
+  c.company || [c.first_name, c.last_name].filter(Boolean).join(' ')
+
+export const orderStatus: Record<string, string> = {
+  quote: 'Offerte', confirmed: 'Bestätigt', out: 'Ausgegeben', returned: 'Zurück', invoiced: 'Verrechnet', cancelled: 'Storniert',
+}
+export const invoiceKind: Record<string, string> = {
+  single: 'Einzelrechnung', collective: 'Sammelrechnung', monthly: 'Monatsabrechnung', credit_note: 'Gutschrift',
+}
