@@ -11,14 +11,14 @@ export default function AddressList() {
   const [rows, setRows] = useState<any[]>([])
   const nav = useNavigate()
   useEffect(() => { api(`/customers?kind=${kindFilter}&q=${encodeURIComponent(q)}`).then(setRows) }, [q, kindFilter])
-  const title = { customer: 'Kunden & Interessenten', supplier: 'Lieferanten', location: 'Eventlocations' }[art] ?? 'Adressen'
+  const title = { customer: 'Kunden & Interessenten', supplier: 'Lieferanten', location: 'Eventlocations', billing: 'Rechnungsadressen' }[art] ?? 'Adressen'
 
   return (
     <Win title={title} wide>
       <div className="listhead">
         
         <select value={art} onChange={(e) => setParams({ art: e.target.value })}>
-          <option value="customer">Kunden & Interessenten</option><option value="supplier">Lieferanten</option><option value="location">Eventlocations</option>
+          <option value="customer">Kunden & Interessenten</option><option value="supplier">Lieferanten</option><option value="location">Eventlocations</option><option value="billing">Rechnungsadressen</option>
         </select>
         <input placeholder="Suchen (Name, Nr., Matchcode, Ort)" value={q} onChange={(e) => setQ(e.target.value)} style={{ width: 260 }} />
         <span className="spacer" />

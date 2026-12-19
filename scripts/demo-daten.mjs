@@ -13,7 +13,7 @@ async function api(path, body, method = body ? 'POST' : 'GET') {
 const day = (offset, h = 8) => { const d = new Date(); d.setDate(d.getDate() + offset); d.setHours(h, 0, 0, 0); return d.toISOString() }
 
 if ((await api('/auth/setup-needed')).needed)
-  await api('/auth/setup', { name: 'Demo Admin', email: 'admin@example.invalid', password: 'demo1234', mandant_name: 'Demo Eventtechnik' })
+  await api('/auth/setup', { name: 'Demo Admin', email: 'admin@example.invalid', password: 'demo1234', mandant_name: 'Rampenlicht Eventsupport', mandant_code: 'RLE' })
 const admin = (await api('/auth/users')).find((u) => u.name === 'Demo Admin')
 await api('/auth/login', { user_id: admin.id, password: 'demo1234' })
 await api('/users', { name: 'Lager Team', email: 'lager@example.invalid', role: 'lager', password: 'demo1234' })
@@ -23,9 +23,11 @@ const ton = await api('/categories', { name: 'Ton' })
 const kabel = await api('/categories', { name: 'Kabel & Zubehör' })
 await api('/categories', { name: 'Moving Heads', parent_id: licht.id })
 
-const kunde = await api('/customers', { kind: 'customer', company: 'Alpenevent GmbH', matchcode: 'ALPEN', street: 'Bahnhofstrasse 12', zip: '8001', city: 'Zürich', phone: '044 000 00 00', email: 'info@alpenevent.example', billing_mode: 'monthly' })
+// Eine Rechnungsadresse (eigene Adresse), die bei zwei Kunden als Rechnungsempfänger hinterlegt ist
+const holding = await api('/customers', { kind: 'billing', company: 'Alpen Holding AG', matchcode: 'HOLDING', attention: 'Kreditoren', street: 'Postfach 100', zip: '6300', city: 'Zug', invoice_reference: 'KST 4711', invoice_email: 'kreditoren@alpenholding.example', billing_mode: 'monthly' })
+const kunde = await api('/customers', { kind: 'customer', company: 'Alpenevent GmbH', matchcode: 'ALPEN', street: 'Bahnhofstrasse 12', zip: '8001', city: 'Zürich', phone: '044 000 00 00', email: 'info@alpenevent.example', billing_mode: 'monthly', invoice_recipient_id: holding.id })
+await api('/customers', { kind: 'customer', company: 'Alpen Catering AG', matchcode: 'ALPCAT', street: 'Seeweg 4', zip: '6300', city: 'Zug', invoice_recipient_id: holding.id })
 await api(`/customers/${kunde.id}/contacts`, { first_name: 'Lea', last_name: 'Muster', role: 'Projektleitung', email: 'lea@alpenevent.example' })
-await api(`/customers/${kunde.id}/billing-addresses`, { label: 'Buchhaltung Holding', company: 'Alpen Holding AG', attention: 'Kreditoren', street: 'Postfach 100', zip: '6300', city: 'Zug', reference: 'KST 4711', is_default: true })
 const kunde2 = await api('/customers', { kind: 'customer', company: 'Musikverein Seetal', street: 'Dorfplatz 3', zip: '5707', city: 'Seengen' })
 await api('/customers', { kind: 'prospect', company: 'Stadtfest Aarau', city: 'Aarau' })
 const loc = await api('/customers', { kind: 'location', company: 'Kongresshaus Seeblick', street: 'Seestrasse 1', zip: '6000', city: 'Luzern' })

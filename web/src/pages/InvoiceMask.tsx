@@ -43,6 +43,7 @@ export default function InvoiceMask() {
           {a.company && <div>{a.company}</div>}{a.attention && <div>{a.attention}</div>}
           <div>{a.street}</div><div>{a.zip} {a.city}</div>
           {a.reference && <div className="muted">Ihre Referenz: {a.reference}</div>}
+          {a.for_customers?.length > 0 && <div className="muted">Leistungen für: {a.for_customers.join(', ')}</div>}
         </div>
         <h1>{invoiceKind[inv.kind]} {inv.number}</h1>
         <p className="muted">

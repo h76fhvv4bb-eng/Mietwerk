@@ -3,7 +3,7 @@ import { z } from "zod";
 import { pool, nextNumber, tx } from "../db/pool.js";
 
 const Customer = z.object({
-  kind: z.enum(["customer", "prospect", "supplier", "location"]).default("customer"),
+  kind: z.enum(["customer", "prospect", "supplier", "location", "billing"]).default("customer"),
   matchcode: z.string().nullish(),
   salutation: z.string().nullish(),
   company: z.string().nullish(),
@@ -25,6 +25,10 @@ const Customer = z.object({
   dunning_enabled: z.boolean().default(true),
   active: z.boolean().default(true),
   notes: z.string().nullish(),
+  attention: z.string().nullish(),
+  invoice_reference: z.string().nullish(),
+  invoice_email: z.string().nullish(),
+  invoice_recipient_id: z.number().int().nullish(),
 });
 
 const Contact = z.object({
@@ -79,6 +83,9 @@ export async function customerRoutes(app: FastifyInstance) {
     c.contacts = (await pool.query(`SELECT * FROM contacts WHERE customer_id=$1 ORDER BY last_name`, [id])).rows;
     c.billing_addresses = (await pool.query(
       `SELECT * FROM billing_addresses WHERE customer_id=$1 ORDER BY is_default DESC, label`, [id])).rows;
+    // Kunden, die diese Adresse als Rechnungsempfänger hinterlegt haben
+    c.billed_for = (await pool.query(
+      `SELECT id, number, company, first_name, last_name, city FROM customers WHERE invoice_recipient_id=$1 ORDER BY coalesce(company, last_name)`, [id])).rows;
     // Vorgänge: Offerten, Aufträge (auch als Location), Rechnungen
     c.orders = (await pool.query(
       `SELECT id, number, status, title, start_at, end_at FROM orders

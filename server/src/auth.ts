@@ -74,18 +74,24 @@ export async function authRoutes(app: FastifyInstance) {
   app.get("/api/auth/users", async () =>
     (await pool.query(`SELECT id, name FROM users WHERE active ORDER BY name`)).rows);
 
+  // Firmenname für den Anmeldedialog (erster aktiver Mandant)
+  app.get("/api/auth/brand", async () =>
+    (await pool.query(`SELECT name, code FROM mandants WHERE active ORDER BY id LIMIT 1`)).rows[0] ?? { name: "", code: "" });
+
   app.get("/api/auth/setup-needed", async () =>
     ({ needed: Number((await pool.query(`SELECT count(*) FROM users`)).rows[0].count) === 0 }));
 
   // Ersteinrichtung: erster Benutzer (Admin) und Name des ersten Mandanten
   app.post("/api/auth/setup", async (req, reply) => {
-    const d = z.object({ name: z.string().min(1), email: z.string().min(1), password: z.string().min(6), mandant_name: z.string().min(1) }).parse(req.body);
+    const d = z.object({ name: z.string().min(1), email: z.string().min(1), password: z.string().min(6), mandant_name: z.string().min(1),
+      mandant_code: z.string().min(1).max(8).optional() }).parse(req.body);
     return tx(async (c) => {
       if (Number((await c.query(`SELECT count(*) FROM users`)).rows[0].count) > 0)
         return reply.code(409).send({ error: "Es gibt bereits Benutzer" });
       await c.query(`INSERT INTO users (email, name, password_hash, role, initials) VALUES ($1,$2,$3,'admin',$4)`,
         [d.email, d.name, await hashPassword(d.password), initials(d.name)]);
-      await c.query(`UPDATE mandants SET name=$1 WHERE id=(SELECT min(id) FROM mandants)`, [d.mandant_name]);
+      await c.query(`UPDATE mandants SET name=$1, code=$2 WHERE id=(SELECT min(id) FROM mandants)`,
+        [d.mandant_name, (d.mandant_code ?? initials(d.mandant_name)).toUpperCase()]);
       return { ok: true };
     });
   });

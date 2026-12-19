@@ -44,6 +44,7 @@ export default function OrderMask() {
   const [chapterTab, setChapterTab] = useState<number | null>(null)
   const [tab, setTab] = useState('Übersicht')
   const [customers, setCustomers] = useState<any[]>([])
+  const [recipients, setRecipients] = useState<any[]>([])
   const [locations, setLocations] = useState<any[]>([])
   const [users, setUsers] = useState<any[]>([])
   const [customer, setCustomer] = useState<any>(null)
@@ -57,12 +58,13 @@ export default function OrderMask() {
   })
   useEffect(() => {
     api('/customers?kind=customer,prospect').then(setCustomers)
+    api('/customers?kind=customer,prospect,billing').then(setRecipients)
     api('/customers?kind=location').then(setLocations)
     api('/users').then(setUsers)
     api('/articles').then(setArticles)
     api('/factor-tables').then(setFactors)
     if (isNew) {
-      setO({ kind: 'rental', status: 'quote', customer_id: params.get('kunde') ? Number(params.get('kunde')) : null, billing_address_id: null,
+      setO({ kind: 'rental', status: 'quote', customer_id: params.get('kunde') ? Number(params.get('kunde')) : null, invoice_recipient_id: null,
         owner_id: session?.user_id, title: '', venue: '', start_at: at(7, 8), end_at: at(7, 18), dispo_start: at(7, 8), dispo_end: at(7, 18),
         setup_at: '', teardown_at: '', delivery_kind: 'delivery', self_delivery: false, delivery_address: '', pickup_address: '', location_id: null,
         discount_bp: 0, sale_discount_bp: 0, weekend_rate: false, vip: false, finished: false, notes: '', billed_days_override_milli: null,
@@ -120,6 +122,7 @@ export default function OrderMask() {
   }, [items, o, articles, factors])
 
   if (!o) return null
+  const defaultRecipient = customer?.invoice_recipient_id ? recipients.find((r) => r.id === customer.invoice_recipient_id) : customer
   const locked = o.status === 'invoiced' || o.status === 'cancelled'
   const set = (k: string) => (v: any) => setO((x: any) => {
     const next = { ...x, [k]: v }
@@ -176,7 +179,7 @@ export default function OrderMask() {
   async function save(opts: { status?: string; close?: boolean; print?: boolean } = {}) {
     try {
       const body: any = {
-        kind: o.kind, status: opts.status ?? o.status, customer_id: o.customer_id, contact_id: o.contact_id ?? null, billing_address_id: o.billing_address_id ?? null,
+        kind: o.kind, status: opts.status ?? o.status, customer_id: o.customer_id, contact_id: o.contact_id ?? null, invoice_recipient_id: o.invoice_recipient_id ?? null,
         owner_id: o.owner_id ?? null, title: o.title, venue: o.venue, discount_bp: o.discount_bp ?? 0, sale_discount_bp: o.sale_discount_bp ?? 0,
         notes: o.notes, billed_days_override_milli: o.billed_days_override_milli ?? null, delivery_address: o.delivery_address, pickup_address: o.pickup_address,
         delivery_kind: o.delivery_kind, self_delivery: !!o.self_delivery, location_id: o.location_id ?? null, offer_valid_until: o.offer_valid_until || null,
@@ -194,7 +197,7 @@ export default function OrderMask() {
     } catch (e: any) { setMsg(e.message) }
   }
   async function invoice() {
-    try { const inv = await api(`/invoices/from-order/${id}`, { body: { billing_address_id: o.billing_address_id ?? null } }); nav(`/rechnungen/${inv.id}`) }
+    try { const inv = await api(`/invoices/from-order/${id}`, { body: {} }); nav(`/rechnungen/${inv.id}`) }
     catch (e: any) { setMsg(e.message) }
   }
   async function packingNote() {
@@ -253,7 +256,7 @@ export default function OrderMask() {
       <div className="ordergrid">
         <div className="kunde">
           <div className="sect">Kundendaten</div>
-          <select value={o.customer_id ?? ''} disabled={locked} onChange={(e) => setO({ ...o, customer_id: e.target.value ? Number(e.target.value) : null, billing_address_id: null, contact_id: null })}>
+          <select value={o.customer_id ?? ''} disabled={locked} onChange={(e) => setO({ ...o, customer_id: e.target.value ? Number(e.target.value) : null, invoice_recipient_id: null, contact_id: null })}>
             <option value="">Kunde wählen…</option>
             {customers.map((c) => <option key={c.id} value={c.id}>{customerName(c)} ({c.number})</option>)}
           </select>
@@ -272,9 +275,10 @@ export default function OrderMask() {
           <div className="form2" style={{ marginTop: 4 }}>
             <label>Ort</label><input value={o.venue ?? ''} onChange={(e) => set('venue')(e.target.value)} />
             <label>Rechnungsadr.</label>
-            <select value={o.billing_address_id ?? ''} disabled={locked} onChange={(e) => set('billing_address_id')(e.target.value ? Number(e.target.value) : null)}>
-              <option value="">Hauptadresse</option>
-              {(customer?.billing_addresses ?? []).map((b: any) => <option key={b.id} value={b.id}>{b.label}</option>)}
+            <select value={o.invoice_recipient_id ?? ''} disabled={locked} onChange={(e) => set('invoice_recipient_id')(e.target.value ? Number(e.target.value) : null)}
+              title="Leer = Standard aus der Kundenadresse">
+              <option value="">{defaultRecipient ? `Standard: ${customerName(defaultRecipient)}` : 'Standard (Kunde)'}</option>
+              {recipients.map((r) => <option key={r.id} value={r.id}>{customerName(r)}{r.city ? `, ${r.city}` : ''}{r.kind === 'billing' ? ' (RA)' : ''}</option>)}
             </select>
           </div>
         </div>

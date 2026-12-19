@@ -13,7 +13,9 @@ export default function Login({ onDone }: { onDone: (s: Session) => void }) {
   const [warehouses, setWarehouses] = useState<any[]>([])
   const [mandantId, setMandantId] = useState<number | null>(null)
   const [warehouseId, setWarehouseId] = useState<number | null>(null)
-  const [setup, setSetup] = useState({ name: '', email: '', password: '', mandant_name: '' })
+  const [setup, setSetup] = useState({ name: '', email: '', password: '', mandant_name: 'Rampenlicht Eventsupport', mandant_code: 'RLE' })
+  const [brand, setBrand] = useState('')
+  useEffect(() => { api('/auth/brand').then((b) => setBrand(b.name)).catch(() => {}) }, [step])
   const [err, setErr] = useState('')
 
   async function loadUsers() {
@@ -58,6 +60,7 @@ export default function Login({ onDone }: { onDone: (s: Session) => void }) {
             <p>Lege den ersten Benutzer (Administrator) und deine Firma an.</p>
             <div className="form2">
               <label>Firma (Mandant)</label><input value={setup.mandant_name} onChange={(e) => setSetup({ ...setup, mandant_name: e.target.value })} />
+              <label>Kürzel</label><input value={setup.mandant_code} maxLength={8} onChange={(e) => setSetup({ ...setup, mandant_code: e.target.value })} />
               <label>Dein Name</label><input value={setup.name} onChange={(e) => setSetup({ ...setup, name: e.target.value })} />
               <label>E-Mail</label><input value={setup.email} onChange={(e) => setSetup({ ...setup, email: e.target.value })} />
               <label>Passwort</label><input type="password" value={setup.password} onChange={(e) => setSetup({ ...setup, password: e.target.value })} />
@@ -70,7 +73,7 @@ export default function Login({ onDone }: { onDone: (s: Session) => void }) {
       {step === 'login' && (
         <div className="win dialog" style={{ width: 620 }}>
           <div className="wintitle">Mietwerk Anmeldung</div>
-          <div className="loginhead"><div className="logo">M</div><div><b>Mietwerk</b><div className="muted">Vermietung & Eventtechnik</div></div></div>
+          <div className="loginhead"><div className="logo">{(brand || 'M').charAt(0)}</div><div><b>{brand || 'Mietwerk'}</b><div className="muted">Mietwerk · Vermietung & Eventtechnik</div></div></div>
           <div className="loginbody">
             <div className="userlist">
               {users.map((u) => <div key={u.id} className={u.id === userId ? 'sel' : ''} onClick={() => { setUserId(u.id); setErr('') }}>{u.name}</div>)}

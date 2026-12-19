@@ -24,7 +24,7 @@ const Order = z.object({
   status: z.enum(["quote", "confirmed", "out", "returned", "invoiced", "cancelled"]).default("quote"),
   customer_id: z.number().int(),
   contact_id: z.number().int().nullish(),
-  billing_address_id: z.number().int().nullish(),
+  invoice_recipient_id: z.number().int().nullish(),
   owner_id: z.number().int().nullish(),
   title: z.string().nullish(),
   venue: z.string().nullish(),
@@ -52,7 +52,7 @@ const Order = z.object({
 type OrderInput = z.infer<typeof Order>;
 
 /** Spalten des Auftragskopfs in fester Reihenfolge (ohne number, mandant_id) */
-const headCols = ["kind", "status", "customer_id", "contact_id", "billing_address_id", "owner_id", "title", "venue", "start_at", "end_at",
+const headCols = ["kind", "status", "customer_id", "contact_id", "invoice_recipient_id", "owner_id", "title", "venue", "start_at", "end_at",
   "dispo_start", "dispo_end", "billed_days_override_milli", "delivery_address", "pickup_address", "offer_valid_until", "setup_at",
   "teardown_at", "delivery_kind", "self_delivery", "location_id", "discount_bp", "sale_discount_bp", "weekend_rate", "vip", "finished", "notes"] as const;
 const headValues = (d: OrderInput) => headCols.map((k) => {
@@ -140,10 +140,12 @@ export function orderSums(order: { discount_bp: number; sale_discount_bp: number
 export async function orderRoutes(app: FastifyInstance) {
   // Auftragsliste mit Netto, Bearbeiter und Status-Kennzeichen (Packschein, Faktura)
   app.get("/api/orders", async (req) => {
-    const { status, customer_id, owner_id, q } = req.query as { status?: string; customer_id?: string; owner_id?: string; q?: string };
+    const { status, customer_id, owner_id, q, recipient_id } =
+      req.query as { status?: string; customer_id?: string; owner_id?: string; q?: string; recipient_id?: string };
     const { rows } = await pool.query(
       `SELECT o.*, coalesce(c.company, trim(coalesce(c.first_name,'')||' '||coalesce(c.last_name,''))) AS customer_name,
               u.initials AS owner_initials, u.name AS owner_name,
+              coalesce(o.invoice_recipient_id, c.invoice_recipient_id, c.id) AS recipient_id,
               (SELECT count(*) FROM packing_notes p WHERE p.order_id=o.id)::int AS packing_notes,
               (SELECT bool_and(p.status='returned') FROM packing_notes p WHERE p.order_id=o.id) AS all_returned,
               (SELECT count(*) FROM invoice_orders io JOIN invoices i ON i.id=io.invoice_id
@@ -159,8 +161,10 @@ export async function orderRoutes(app: FastifyInstance) {
          AND ($3::int IS NULL OR o.owner_id=$3)
          AND ($4::text IS NULL OR o.number ILIKE '%'||$4||'%' OR o.title ILIKE '%'||$4||'%' OR c.company ILIKE '%'||$4||'%'
               OR c.last_name ILIKE '%'||$4||'%' OR o.venue ILIKE '%'||$4||'%')
+         AND ($6::int IS NULL OR coalesce(o.invoice_recipient_id, c.invoice_recipient_id, c.id)=$6)
        ORDER BY o.number DESC LIMIT 1000`,
-      [status || null, customer_id ? Number(customer_id) : null, owner_id ? Number(owner_id) : null, q || null, sessionOf(req).mandant_id]);
+      [status || null, customer_id ? Number(customer_id) : null, owner_id ? Number(owner_id) : null, q || null, sessionOf(req).mandant_id,
+       recipient_id ? Number(recipient_id) : null]);
     return rows;
   });
 
@@ -189,9 +193,6 @@ export async function orderRoutes(app: FastifyInstance) {
     const d = Order.parse(req.body);
     const s = sessionOf(req);
     return tx(async (c) => {
-      // Ohne explizite Rechnungsadresse: Standard-Rechnungsadresse des Kunden
-      d.billing_address_id ??= (await c.query(
-        `SELECT id FROM billing_addresses WHERE customer_id=$1 AND is_default`, [d.customer_id])).rows[0]?.id ?? null;
       d.owner_id ??= s.user_id;
       const number = await nextNumber(c, "order");
       const o = (await c.query(

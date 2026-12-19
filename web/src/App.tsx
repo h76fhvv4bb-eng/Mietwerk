@@ -30,7 +30,7 @@ type Entry = [string, string] | null
 const menus: [string, Entry[]][] = [
   ['Datei', [['/einstellungen', 'Einstellungen (Benutzer, Mandanten, Staffeln)'], null, ['#mandant', 'Mandantenwechsel'], ['#logout', 'Abmelden']]],
   ['Stammdaten', [
-    ['/adressen?art=customer', 'Adressliste'], ['/adressen/neu', 'Adresse anlegen'], ['/adressen?art=supplier', 'Lieferanten'], ['/adressen?art=location', 'Eventlocationliste'],
+    ['/adressen?art=customer', 'Adressliste'], ['/adressen/neu', 'Adresse anlegen'], ['/adressen?art=supplier', 'Lieferanten'], ['/adressen?art=location', 'Eventlocationliste'], ['/adressen?art=billing', 'Rechnungsadressen'],
     null, ['/artikel', 'Artikelliste'], ['/artikel/neu', 'Artikel anlegen'], ['/artikelsuche', 'Artikelsuche'],
   ]],
   ['Auftrag', [
