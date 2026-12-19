@@ -71,7 +71,7 @@ export async function invoiceRoutes(app: FastifyInstance) {
     const id = Number((req.params as { id: string }).id);
     const inv = (await pool.query(`SELECT * FROM invoices WHERE id=$1`, [id])).rows[0];
     if (!inv) return reply.code(404).send({ error: "Rechnung nicht gefunden" });
-    inv.items = (await pool.query(`SELECT * FROM invoice_items WHERE invoice_id=$1 ORDER BY position`, [id])).rows;
+    inv.items = (await pool.query(`SELECT ii.*, o.number AS order_number, o.title AS order_title FROM invoice_items ii LEFT JOIN orders o ON o.id=ii.order_id WHERE ii.invoice_id=$1 ORDER BY ii.position`, [id])).rows;
     return inv;
   });
 

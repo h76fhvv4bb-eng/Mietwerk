@@ -39,7 +39,7 @@ export async function availability(articleId: number, start: string, end: string
      booked AS (
        SELECT coalesce(sum(oi.quantity),0)::int AS used
        FROM order_items oi JOIN orders o ON o.id=oi.order_id
-       WHERE oi.article_id=$1 AND o.status IN ('confirmed','out')
+       WHERE oi.article_id=$1 AND o.status IN ('confirmed','out','invoiced')
          AND tstzrange(o.start_at,o.end_at) && tstzrange($2::timestamptz,$3::timestamptz)
          AND ($4::int IS NULL OR o.id <> $4))
      SELECT stock.total, booked.used, stock.total - booked.used AS free FROM stock, booked`,
@@ -83,8 +83,8 @@ export async function orderRoutes(app: FastifyInstance) {
   });
 
   app.get("/api/availability/:articleId", async (req) => {
-    const { start, end } = req.query as { start: string; end: string };
-    return availability(Number((req.params as { articleId: string }).articleId), start, end);
+    const { start, end, exclude } = req.query as { start: string; end: string; exclude?: string };
+    return availability(Number((req.params as { articleId: string }).articleId), start, end, exclude ? Number(exclude) : undefined);
   });
 
   app.post("/api/orders", async (req) => {
@@ -134,7 +134,7 @@ export async function orderRoutes(app: FastifyInstance) {
                 ELSE (SELECT count(*) FROM devices d WHERE d.article_id=a.id AND d.status IN ('available','out')) END::int AS total
          FROM articles a WHERE a.active AND a.kind='rental')
        SELECT s.id AS article_id, s.number, s.name, s.total, d.day,
-              coalesce(sum(oi.quantity) FILTER (WHERE o.status IN ('confirmed','out')),0)::int AS booked,
+              coalesce(sum(oi.quantity) FILTER (WHERE o.status IN ('confirmed','out','invoiced')),0)::int AS booked,
               coalesce(sum(oi.quantity) FILTER (WHERE o.status='quote'),0)::int AS quoted
        FROM stock s CROSS JOIN days d
        LEFT JOIN order_items oi ON oi.article_id=s.id
@@ -152,10 +152,10 @@ export async function orderRoutes(app: FastifyInstance) {
               (CASE WHEN a.tracking='bulk' THEN a.bulk_quantity
                ELSE (SELECT count(*) FROM devices d WHERE d.article_id=a.id AND d.status IN ('available','out')) END)::int AS total,
               (SELECT coalesce(sum(oi2.quantity),0) FROM order_items oi2 JOIN orders o2 ON o2.id=oi2.order_id
-               WHERE oi2.article_id=a.id AND o2.status IN ('confirmed','out')
+               WHERE oi2.article_id=a.id AND o2.status IN ('confirmed','out','invoiced')
                  AND tstzrange(o2.start_at,o2.end_at) && tstzrange(o.start_at,o.end_at))::int AS booked
        FROM orders o JOIN order_items oi ON oi.order_id=o.id JOIN articles a ON a.id=oi.article_id
-       WHERE o.status IN ('quote','confirmed','out') AND o.end_at > now() - interval '1 day'
+       WHERE o.status IN ('quote','confirmed','out','invoiced') AND o.end_at > now() - interval '1 day'
        ORDER BY o.start_at`)).rows.filter((r) => r.booked > r.total));
 
   app.patch("/api/orders/:id/status", async (req) => {

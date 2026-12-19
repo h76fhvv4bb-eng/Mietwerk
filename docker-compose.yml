@@ -1,0 +1,20 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: mietwerk
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-mietwerk}
+      POSTGRES_DB: mietwerk
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on: [db]
+    environment:
+      DATABASE_URL: postgres://mietwerk:${DB_PASSWORD:-mietwerk}@db:5432/mietwerk
+    ports:
+      - "3000:3000"
+volumes:
+  dbdata:
