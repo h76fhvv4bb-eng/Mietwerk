@@ -17,6 +17,8 @@ const Item = z.object({
   discount_bp: z.number().int().min(0).max(10000).default(0),
   vat_rate_bp: z.number().int().optional(),
   is_component: z.boolean().optional(),
+  // gewähltes optionales Material (Menge je Hauptartikel)
+  options: z.array(z.object({ article_id: z.number().int(), quantity: z.number().int().min(1).default(1) })).default([]),
 });
 
 const Order = z.object({
@@ -97,7 +99,20 @@ async function applyStatus(c: PoolClient, id: number, from: string, to: string, 
 }
 
 /** Verfügbare Menge eines Artikels im Zeitraum (Bestand minus Belegung durch bestätigte Aufträge). */
-export async function availability(articleId: number, start: string, end: string, excludeOrderId?: number) {
+export async function availability(articleId: number, start: string, end: string, excludeOrderId?: number, depth = 0): Promise<{ total: number; used: number; free: number; virtual?: boolean }> {
+  const art = (await pool.query(`SELECT bundle_type FROM articles WHERE id=$1`, [articleId])).rows[0];
+  if (art?.bundle_type === "virtual" && depth < 5) {
+    // Virtuelles Bundle: so oft verfügbar, wie das feste Material es zulässt
+    const comps = (await pool.query(`SELECT component_id, quantity FROM article_components WHERE article_id=$1 AND kind='fixed'`, [articleId])).rows;
+    if (!comps.length) return { total: 0, used: 0, free: 0, virtual: true };
+    let total = Infinity, free = Infinity;
+    for (const k of comps) {
+      const a = await availability(k.component_id, start, end, excludeOrderId, depth + 1);
+      total = Math.min(total, Math.floor(a.total / k.quantity));
+      free = Math.min(free, Math.floor(a.free / k.quantity));
+    }
+    return { total, used: total - free, free, virtual: true };
+  }
   const { rows } = await pool.query(
     `WITH stock AS (
        SELECT CASE WHEN a.tracking='bulk' THEN a.bulk_quantity
@@ -141,18 +156,37 @@ async function insertItems(c: PoolClient, orderId: number, d: OrderInput) {
       [orderId, pos++, it.item_type, it.article_id ?? null, it.text ?? art?.name ?? "", structural ? 0 : it.quantity, it.spare_quantity,
        price, it.hours ?? null, days, art?.not_discountable ? 0 : it.discount_bp, it.vat_rate_bp ?? art?.vat_rate_bp ?? 810])).rows[0];
     if (!art) continue;
-    // Festes Zubehör (Materialliste) automatisch mitdisponieren, ohne eigenen Preis
-    const comps = (await c.query(
-      `SELECT ac.quantity, a.id, a.name, a.vat_rate_bp FROM article_components ac JOIN articles a ON a.id=ac.component_id
-       WHERE ac.article_id=$1 AND ac.kind='fixed' ORDER BY a.name`, [art.id])).rows;
-    for (const k of comps) {
-      await c.query(
-        `INSERT INTO order_items (order_id, position, item_type, article_id, text, quantity, unit_price, billed_days_milli, discount_bp,
-                                  vat_rate_bp, parent_item_id, is_component)
-         VALUES ($1,$2,$3,$4,$5,$6,0,1000,0,$7,$8,true)`,
-        [orderId, pos++, it.item_type, k.id, k.name, k.quantity * it.quantity, k.vat_rate_bp, parent.id]);
-    }
+    pos = await expandBundle(c, orderId, pos, parent.id, art, it.quantity, it.item_type, 1, it.options, new Set([art.id]));
   }
+}
+
+/**
+ * Material eines Bundles als Unterpositionen einfügen (ohne eigenen Preis, aber mitdisponiert):
+ * festes Material immer, optionales Material nur, wenn im Auftrag gewählt. Verschachtelte Bundles werden aufgelöst.
+ */
+async function expandBundle(c: PoolClient, orderId: number, pos: number, parentId: number, art: any, qty: number, itemType: string,
+  depth: number, options: { article_id: number; quantity: number }[], seen: Set<number>): Promise<number> {
+  if (depth > 5) return pos;
+  const comps = (await c.query(
+    `SELECT ac.quantity, ac.no_print, a.* FROM article_components ac JOIN articles a ON a.id=ac.component_id
+     WHERE ac.article_id=$1 AND ac.kind='fixed' ORDER BY ac.sort, a.name`, [art.id])).rows;
+  const rows: { a: any; per: number; kind: "fixed" | "optional"; noPrint: boolean }[] =
+    comps.map((k) => ({ a: k, per: k.quantity, kind: "fixed", noPrint: k.no_print }));
+  for (const o of options) {
+    const a = (await c.query(`SELECT * FROM articles WHERE id=$1`, [o.article_id])).rows[0];
+    if (a) rows.push({ a, per: o.quantity, kind: "optional", noPrint: false });
+  }
+  for (const r of rows) {
+    if (seen.has(r.a.id)) continue;
+    const row = (await c.query(
+      `INSERT INTO order_items (order_id, position, item_type, article_id, text, quantity, unit_price, billed_days_milli, discount_bp,
+                                vat_rate_bp, parent_item_id, is_component, component_kind, depth, hide_print)
+       VALUES ($1,$2,$3,$4,$5,$6,0,1000,0,$7,$8,true,$9,$10,$11) RETURNING id`,
+      [orderId, pos++, itemType, r.a.id, r.a.name, r.per * qty, r.a.vat_rate_bp, parentId, r.kind, depth,
+       r.noPrint || !art.print_components])).rows[0];
+    pos = await expandBundle(c, orderId, pos, row.id, r.a, r.per * qty, itemType, depth + 1, [], new Set([...seen, r.a.id]));
+  }
+  return pos;
 }
 
 /** Summen eines Vorgangs nach Positionsart (Rappen) */
@@ -206,7 +240,9 @@ export async function orderRoutes(app: FastifyInstance) {
     const o = (await pool.query(`SELECT * FROM orders WHERE id=$1`, [id])).rows[0];
     if (!o) return reply.code(404).send({ error: "Vorgang nicht gefunden" });
     o.items = (await pool.query(
-      `SELECT oi.*, a.number AS article_number, a.weight_g FROM order_items oi LEFT JOIN articles a ON a.id=oi.article_id
+      `SELECT oi.*, a.number AS article_number, a.weight_g, a.bundle_type, a.bundle_fixed,
+              EXISTS (SELECT 1 FROM article_components ac WHERE ac.article_id=a.id AND ac.kind IN ('optional','accessory','alternative')) AS has_options
+       FROM order_items oi LEFT JOIN articles a ON a.id=oi.article_id
        WHERE oi.order_id=$1 ORDER BY oi.position`, [id])).rows;
     o.sums = orderSums(o, o.items);
     o.packing_notes = (await pool.query(`SELECT * FROM packing_notes WHERE order_id=$1 ORDER BY id`, [id])).rows;
@@ -279,9 +315,9 @@ export async function orderRoutes(app: FastifyInstance) {
       await logOrder(c, o.id, s.user_id, "angelegt", `Angebot ${number} als Kopie von ${src.number} angelegt`);
       await c.query(
         `INSERT INTO order_items (order_id, position, item_type, article_id, text, quantity, spare_quantity, unit_price, hours,
-                                  billed_days_milli, discount_bp, vat_rate_bp, is_component)
+                                  billed_days_milli, discount_bp, vat_rate_bp, is_component, component_kind, depth, hide_print)
          SELECT $2, position, item_type, article_id, text, quantity, spare_quantity, unit_price, hours, billed_days_milli, discount_bp,
-                vat_rate_bp, is_component FROM order_items WHERE order_id=$1 ORDER BY position`, [id, o.id]);
+                vat_rate_bp, is_component, component_kind, depth, hide_print FROM order_items WHERE order_id=$1 ORDER BY position`, [id, o.id]);
       return o;
     });
   });
@@ -305,9 +341,9 @@ export async function orderRoutes(app: FastifyInstance) {
         [id, number, version, root, s.user_id])).rows[0];
       await c.query(
         `INSERT INTO order_items (order_id, position, item_type, article_id, text, quantity, spare_quantity, unit_price, hours,
-                                  billed_days_milli, discount_bp, vat_rate_bp, is_component)
+                                  billed_days_milli, discount_bp, vat_rate_bp, is_component, component_kind, depth, hide_print)
          SELECT $2, position, item_type, article_id, text, quantity, spare_quantity, unit_price, hours, billed_days_milli, discount_bp,
-                vat_rate_bp, is_component FROM order_items WHERE order_id=$1 ORDER BY position`, [id, o.id]);
+                vat_rate_bp, is_component, component_kind, depth, hide_print FROM order_items WHERE order_id=$1 ORDER BY position`, [id, o.id]);
       await c.query(
         `INSERT INTO order_schedule (order_id, position, phase, start_at, end_at, description, responsible_id, reminder)
          SELECT $2, position, phase, start_at, end_at, description, responsible_id, reminder FROM order_schedule WHERE order_id=$1`, [id, o.id]);
@@ -388,7 +424,7 @@ export async function orderRoutes(app: FastifyInstance) {
          SELECT a.id, a.number, a.name,
                 CASE WHEN a.tracking='bulk' THEN a.bulk_quantity
                 ELSE (SELECT count(*) FROM devices d WHERE d.article_id=a.id AND d.status IN ('available','out')) END::int AS total
-         FROM articles a WHERE a.active AND a.is_rental AND a.dispo_control)
+         FROM articles a WHERE a.active AND a.is_rental AND a.dispo_control AND a.bundle_type <> 'virtual')
        SELECT s.id AS article_id, s.number, s.name, s.total, d.day,
               coalesce(sum(oi.quantity + oi.spare_quantity) FILTER (WHERE o.status IN ('confirmed','out','invoiced')),0)::int AS booked,
               coalesce(sum(oi.quantity) FILTER (WHERE o.status='quote'),0)::int AS quoted
@@ -412,6 +448,7 @@ export async function orderRoutes(app: FastifyInstance) {
                  AND tstzrange(o2.dispo_start,o2.dispo_end) && tstzrange(o.dispo_start,o.dispo_end))::int AS booked
        FROM orders o JOIN order_items oi ON oi.order_id=o.id JOIN articles a ON a.id=oi.article_id
        WHERE o.status IN ('quote','confirmed','out','invoiced') AND o.dispo_end > now() - interval '1 day' AND a.dispo_control
+         AND a.bundle_type <> 'virtual'
        ORDER BY o.dispo_start`)).rows.filter((r) => r.booked > r.total));
 
   // TeamAgenda: Vorgänge im Zeitraum mit Dispo- und Eventzeit

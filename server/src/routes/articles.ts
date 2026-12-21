@@ -45,6 +45,34 @@ const Article = z.object({
   checkout_serial_only: z.boolean().default(false),
   factor_table_id: z.number().int().nullish(),
   sale_stock: z.number().int().min(0).default(0),
+  bundle_type: z.enum(["none", "bundle", "virtual"]).default("none"),
+  bundle_fixed: z.boolean().default(false),
+  print_components: z.boolean().default(true),
+  group_no: z.string().nullish(),
+  manufacturer_country: z.string().nullish(),
+  rrp: z.number().int().nullish(),
+  customs_tariff_no: z.string().nullish(),
+  width_cm: z.number().nullish(),
+  height_cm: z.number().nullish(),
+  depth_cm: z.number().nullish(),
+  gross_width_cm: z.number().nullish(),
+  gross_height_cm: z.number().nullish(),
+  gross_depth_cm: z.number().nullish(),
+  gross_weight_g: z.number().int().nullish(),
+  voltage_v: z.number().int().nullish(),
+  current_a: z.number().nullish(),
+  power_connector: z.string().nullish(),
+  protection_class: z.string().nullish(),
+  ip_rating: z.string().nullish(),
+  teardown_minutes: z.number().int().nullish(),
+  crew_needed: z.number().int().nullish(),
+  not_insurable: z.boolean().default(false),
+  webshop_export: z.boolean().default(false),
+  is_resource: z.boolean().default(false),
+  account_rental: z.string().nullish(),
+  account_sale: z.string().nullish(),
+  cost_center: z.string().nullish(),
+  internal_note: z.string().nullish(),
 });
 const cols = Object.keys(Article.shape);
 
@@ -58,15 +86,27 @@ const Device = z.object({
   last_check: z.string().nullish(),
   next_check: z.string().nullish(),
   notes: z.string().nullish(),
+  external_barcode: z.string().nullish(),
+  owner: z.string().nullish(),
+  supplier_id: z.number().int().nullish(),
+  condition: z.enum(["new", "good", "used", "damaged"]).default("good"),
+  warranty_until: z.string().nullish(),
+  usage: z.enum(["rental", "sale", "used_sale"]).default("rental"),
+  installed_in_id: z.number().int().nullish(),
 });
 const deviceCols = Object.keys(Device.shape);
 
 const Component = z.object({
   component_id: z.number().int(),
   quantity: z.number().int().min(1).default(1),
-  kind: z.enum(["fixed", "optional", "alternative"]).default("fixed"),
+  kind: z.enum(["fixed", "optional", "accessory", "alternative"]).default("fixed"),
+  preselected: z.boolean().default(false),
+  no_print: z.boolean().default(false),
+  in_case: z.boolean().default(false),
+  note: z.string().nullish(),
 });
 
+const httpError = (statusCode: number, message: string) => Object.assign(new Error(message), { statusCode });
 const val = (d: object, keys: string[]) => keys.map((k) => (d as Record<string, unknown>)[k] ?? null);
 const setList = (keys: string[]) => keys.map((k, i) => `${k}=$${i + 2}`).join(",");
 const params = (keys: string[], offset = 2) => keys.map((_, i) => `$${i + offset}`).join(",");
@@ -81,13 +121,15 @@ export async function articleRoutes(app: FastifyInstance) {
     const f = z.object({
       q: z.string().default(""), category_id: z.coerce.number().int().optional(), kind: z.string().optional(),
       name: z.string().optional(), number: z.string().optional(), inventory_no: z.string().optional(), serial: z.string().optional(),
-      supplier_id: z.coerce.number().int().optional(), manufacturer: z.string().optional(),
+      supplier_id: z.coerce.number().int().optional(), manufacturer: z.string().optional(), bundle: z.string().optional(),
     }).parse(req.query);
     const like = (v?: string) => (v ? `%${v}%` : null);
     return (await pool.query(
       `SELECT a.*, c.name AS category,
               (SELECT count(*) FROM devices d WHERE d.article_id=a.id AND d.status NOT IN ('retired','lost'))::int AS device_count,
-              (SELECT min(d.inventory_no) FROM devices d WHERE d.article_id=a.id) AS first_inventory_no
+              (SELECT min(d.inventory_no) FROM devices d WHERE d.article_id=a.id) AS first_inventory_no,
+              (SELECT string_agg(DISTINCT ac.kind, ',') FROM article_components ac WHERE ac.article_id=a.id) AS component_kinds,
+              EXISTS (SELECT 1 FROM article_components ac WHERE ac.component_id=a.id) AS used_as_material
        FROM articles a LEFT JOIN categories c ON c.id=a.category_id
        WHERE ($1 = '' OR a.number ILIKE '%'||$1||'%' OR a.name ILIKE '%'||$1||'%' OR a.ean = $1 OR a.matchcode ILIKE '%'||$1||'%'
               OR EXISTS (SELECT 1 FROM devices d WHERE d.article_id=a.id AND (d.inventory_no ILIKE $1 OR d.serial_number ILIKE $1)))
@@ -99,9 +141,11 @@ export async function articleRoutes(app: FastifyInstance) {
          AND ($7::text IS NULL OR EXISTS (SELECT 1 FROM devices d WHERE d.article_id=a.id AND d.serial_number ILIKE $7))
          AND ($8::int IS NULL OR EXISTS (SELECT 1 FROM article_suppliers s WHERE s.article_id=a.id AND s.supplier_id=$8))
          AND ($9::text IS NULL OR a.manufacturer ILIKE $9)
+         AND ($10::text IS NULL OR ($10 = 'any' AND (a.bundle_type <> 'none' OR EXISTS (SELECT 1 FROM article_components ac WHERE ac.article_id=a.id)))
+              OR a.bundle_type = $10)
        ORDER BY a.name LIMIT 1000`,
       [f.q, f.category_id ?? null, f.kind || null, like(f.name), like(f.number), like(f.inventory_no), like(f.serial),
-       f.supplier_id ?? null, like(f.manufacturer)])).rows;
+       f.supplier_id ?? null, like(f.manufacturer), f.bundle || null])).rows;
   });
 
   app.get("/api/articles/:id", async (req, reply) => {
@@ -110,8 +154,14 @@ export async function articleRoutes(app: FastifyInstance) {
     if (!a) return reply.code(404).send({ error: "Artikel nicht gefunden" });
     a.devices = (await pool.query(`SELECT * FROM devices WHERE article_id=$1 ORDER BY inventory_no`, [id])).rows;
     a.components = (await pool.query(
-      `SELECT ac.*, a.number, a.name FROM article_components ac JOIN articles a ON a.id=ac.component_id
-       WHERE ac.article_id=$1 ORDER BY ac.kind, a.name`, [id])).rows;
+      `SELECT ac.*, a.number, a.name, a.day_price, a.sale_price, a.vat_rate_bp, a.kind AS article_kind, a.is_rental, a.weight_g,
+              a.bundle_type AS component_bundle_type
+       FROM article_components ac JOIN articles a ON a.id=ac.component_id
+       WHERE ac.article_id=$1 ORDER BY ac.sort, a.name`, [id])).rows;
+    // "Wo bin ich drin?": Bundles, die diesen Artikel als Material enthalten
+    a.used_in = (await pool.query(
+      `SELECT ac.kind, ac.quantity, a.id, a.number, a.name, a.bundle_type FROM article_components ac JOIN articles a ON a.id=ac.article_id
+       WHERE ac.component_id=$1 ORDER BY a.name`, [id])).rows;
     a.suppliers = (await pool.query(
       `SELECT s.*, c.number AS supplier_no, coalesce(c.company, c.last_name) AS supplier_name
        FROM article_suppliers s JOIN customers c ON c.id=s.supplier_id WHERE s.article_id=$1 ORDER BY s.preferred DESC, c.company`, [id])).rows;
@@ -153,10 +203,23 @@ export async function articleRoutes(app: FastifyInstance) {
   app.put("/api/articles/:id/components", async (req) => {
     const articleId = idOf(req);
     const list = z.array(Component).parse(req.body);
+    if (list.some((k) => k.component_id === articleId)) throw httpError(400, "Ein Artikel kann nicht sein eigenes Material sein");
+    if (new Set(list.map((k) => k.component_id)).size !== list.length) throw httpError(400, "Jeder Artikel darf nur einmal in der Materialliste stehen");
     return tx(async (c) => {
+      // Zirkelbezug verhindern: kein Material darf (auch verschachtelt) diesen Artikel enthalten
+      const loop = (await c.query(
+        `WITH RECURSIVE sub(id) AS (
+           SELECT unnest($2::int[])
+           UNION SELECT ac.component_id FROM article_components ac JOIN sub ON ac.article_id=sub.id)
+         SELECT 1 FROM sub WHERE id=$1 LIMIT 1`, [articleId, list.map((k) => k.component_id)])).rowCount;
+      if (loop) throw httpError(400, "Zirkelbezug: ein Material enthält diesen Artikel bereits als Bundle-Bestandteil");
       await c.query(`DELETE FROM article_components WHERE article_id=$1`, [articleId]);
+      let sort = 1;
       for (const k of list)
-        await c.query(`INSERT INTO article_components VALUES ($1,$2,$3,$4)`, [articleId, k.component_id, k.quantity, k.kind]);
+        await c.query(
+          `INSERT INTO article_components (article_id, component_id, quantity, kind, sort, preselected, no_print, in_case, note)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+          [articleId, k.component_id, k.quantity, k.kind, sort++, k.preselected, k.no_print, k.in_case, k.note ?? null]);
       return { ok: true };
     });
   });

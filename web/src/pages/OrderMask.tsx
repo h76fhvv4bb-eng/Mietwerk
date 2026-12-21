@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
-import { Boxes, PenLine, Wrench, Truck, Heading, Sigma, BookMarked, CopyPlus, Trash2, Search } from 'lucide-react'
+import { Boxes, PackageOpen, PenLine, Wrench, Truck, Heading, Sigma, BookMarked, CopyPlus, Trash2, Search } from 'lucide-react'
 import { api, chf, customerName, fromLocalInput, invoiceKind, invoiceStatus, itemTypeLabel, packingStatus, toLocalInput } from '../api'
 import Win from '../components/Win'
 import { LogTab, ScheduleTab, TasksTab } from '../components/OrderTabs'
@@ -9,6 +9,37 @@ import { useSession } from '../session'
 type Item = {
   item_type: string; article_id: number | null; article_number?: string; text: string; quantity: number; spare_quantity: number
   unit_price: number; discount_bp: number; vat_rate_bp: number; hours?: number | null; is_component?: boolean; weight_g?: number | null; free?: number
+  component_kind?: 'fixed' | 'optional'; depth?: number; per?: number; hide_print?: boolean; bundle_type?: string; has_options?: boolean
+}
+type BundleDlg = { i: number; art: any; opt: Record<number, number>; acc: Record<number, number>; alt: number | null }
+
+/** Ende des Bundle-Blocks: Index nach dem letzten Material, das zur Position i gehört */
+const blockEnd = (list: Item[], i: number) => { let e = i + 1; while (e < list.length && list[e].is_component) e++; return e }
+
+/** Menge je Einheit des übergeordneten Artikels für geladene Materialzeilen berechnen */
+function withPer(list: Item[]): Item[] {
+  const stack: number[] = []
+  return list.map((it) => {
+    if (!it.is_component) { stack.length = 0; stack[0] = it.quantity || 1; return it }
+    const d = it.depth || 1
+    const parent = stack[d - 1] || 1
+    stack[d] = it.quantity
+    return { ...it, per: it.per ?? Math.max(1, Math.round(it.quantity / parent)) }
+  })
+}
+
+/** Materialmengen eines Blocks an eine neue Menge des Hauptartikels anpassen */
+function scaleBlock(list: Item[], i: number, qty: number): Item[] {
+  const e = blockEnd(list, i)
+  const stack: number[] = [qty]
+  return list.map((it, j) => {
+    if (j === i) return { ...it, quantity: qty }
+    if (j <= i || j >= e) return it
+    const d = it.depth || 1
+    const q = (it.per ?? 1) * (stack[d - 1] ?? qty)
+    stack[d] = q
+    return { ...it, quantity: q }
+  })
 }
 const PRICED = ['rental', 'sale', 'service', 'transport']
 const STRUCT = ['chapter', 'heading', 'subtotal', 'text']
@@ -52,10 +83,11 @@ export default function OrderMask() {
   const [articles, setArticles] = useState<any[]>([])
   const [factors, setFactors] = useState<any[]>([])
   const [msg, setMsg] = useState('')
+  const [bundleDlg, setBundleDlg] = useState<BundleDlg | null>(null)
 
   const load = () => api(`/orders/${id}`).then((r) => {
     setO({ ...r, ...Object.fromEntries(timeKeys.map((k) => [k, toLocalInput(r[k])])) })
-    setItems(r.items)
+    setItems(withPer(r.items))
   })
   useEffect(() => {
     api('/customers?kind=customer,prospect').then(setCustomers)
@@ -173,8 +205,69 @@ export default function OrderMask() {
     const v = value.trim()
     const a = articles.find((x) => x.number === v) ?? articles.find((x) => `${x.number} · ${x.name}` === v) ?? articles.find((x) => x.name.toLowerCase() === v.toLowerCase())
     if (!a) { setItem(i, { text: value }); return }
+    applyArticle(i, a, items)
+  }
+
+  /** Materialzeilen (festes und gewähltes optionales Material) für einen Bundle-Artikel */
+  function componentRows(detail: any, parent: Item, optional: { article_id: number; quantity: number }[]): Item[] {
+    const row = (k: any, per: number, kind: 'fixed' | 'optional'): Item => ({
+      item_type: parent.item_type, article_id: k.component_id ?? k.id, article_number: k.number, text: k.name, quantity: per * (parent.quantity || 1), per,
+      spare_quantity: 0, unit_price: 0, discount_bp: 0, vat_rate_bp: k.vat_rate_bp ?? 810, is_component: true, component_kind: kind, depth: 1,
+      weight_g: k.weight_g, hide_print: !!k.no_print || !detail.print_components,
+    })
+    const fixed = detail.components.filter((k: any) => k.kind === 'fixed').map((k: any) => row(k, k.quantity, 'fixed'))
+    const opts = optional.map((o) => {
+      const k = detail.components.find((x: any) => x.component_id === o.article_id) ?? { ...articles.find((x) => x.id === o.article_id), component_id: o.article_id }
+      return row(k, o.quantity, 'optional')
+    })
+    return [...fixed, ...opts]
+  }
+
+  /** Artikel in Zeile i setzen; Bundles bringen ihr Material mit, Optionen öffnen den Bundle-Dialog */
+  async function applyArticle(i: number, a: any, list: Item[]) {
     const type = a.kind === 'service' ? 'service' : a.is_rental ? 'rental' : 'sale'
-    setItem(i, { article_id: a.id, article_number: a.number, text: a.name, item_type: type, unit_price: type === 'sale' ? a.sale_price : a.day_price, vat_rate_bp: a.vat_rate_bp, weight_g: a.weight_g })
+    const main: Item = { ...list[i], article_id: a.id, article_number: a.number, text: a.name, item_type: type, unit_price: type === 'sale' ? a.sale_price : a.day_price,
+      vat_rate_bp: a.vat_rate_bp, weight_g: a.weight_g, bundle_type: a.bundle_type }
+    const detail = await api(`/articles/${a.id}`)
+    main.has_options = detail.components.some((k: any) => k.kind !== 'fixed')
+    const pre = detail.components.filter((k: any) => k.kind === 'optional' && k.preselected).map((k: any) => ({ article_id: k.component_id, quantity: k.quantity }))
+    const next = [...list.slice(0, i), main, ...componentRows(detail, main, pre), ...list.slice(blockEnd(list, i))]
+    setItems(next)
+    if (main.has_options) openBundle(i, detail, next)
+  }
+
+  function openBundle(i: number, detail: any, list: Item[]) {
+    const block = list.slice(i + 1, blockEnd(list, i))
+    const opt: Record<number, number> = {}, acc: Record<number, number> = {}
+    for (const k of detail.components) {
+      if (k.kind === 'optional') opt[k.component_id] = block.find((b) => b.component_kind === 'optional' && b.article_id === k.component_id)?.per ?? 0
+      if (k.kind === 'accessory') acc[k.component_id] = k.preselected ? k.quantity * (list[i].quantity || 1) : 0
+    }
+    setBundleDlg({ i, art: detail, opt, acc, alt: null })
+  }
+
+  async function bundleOptionsForCur() {
+    if (cur == null || items[cur].is_component || !items[cur].article_id) return
+    const detail = await api(`/articles/${items[cur].article_id}`)
+    if (!detail.components.length) { setMsg('Dieser Artikel hat keine Materialliste.'); return }
+    openBundle(cur, detail, items)
+  }
+
+  function confirmBundle() {
+    if (!bundleDlg) return
+    const { i, art, opt, acc, alt } = bundleDlg
+    setBundleDlg(null)
+    if (alt) { const a = articles.find((x) => x.id === alt); if (a) applyArticle(i, a, items); return }
+    const main = items[i]
+    const chosen = Object.entries(opt).filter(([, q]) => q > 0).map(([id, q]) => ({ article_id: Number(id), quantity: q }))
+    const extra: Item[] = Object.entries(acc).filter(([, q]) => q > 0).map(([id, q]) => {
+      const a = articles.find((x) => x.id === Number(id))
+      const type = a?.kind === 'service' ? 'service' : a?.is_rental ? 'rental' : 'sale'
+      return { item_type: type, article_id: Number(id), article_number: a?.number, text: a?.name ?? '', quantity: q, spare_quantity: 0,
+        unit_price: type === 'sale' ? a?.sale_price ?? 0 : a?.day_price ?? 0, discount_bp: 0, vat_rate_bp: a?.vat_rate_bp ?? 810, weight_g: a?.weight_g }
+    })
+    const e = blockEnd(items, i)
+    setItems([...items.slice(0, i + 1), ...componentRows(art, main, chosen), ...extra, ...items.slice(e)])
   }
 
   async function save(opts: { status?: string; close?: boolean; print?: boolean } = {}) {
@@ -186,8 +279,10 @@ export default function OrderMask() {
         delivery_kind: o.delivery_kind, self_delivery: !!o.self_delivery, location_id: o.location_id ?? null, offer_valid_until: o.offer_valid_until || null,
         weekend_rate: !!o.weekend_rate, vip: !!o.vip, finished: !!o.finished,
         ...Object.fromEntries(timeKeys.map((k) => [k, fromLocalInput(o[k])])),
-        items: items.filter((i) => !i.is_component).map(({ item_type, article_id, text, quantity, spare_quantity, unit_price, discount_bp, vat_rate_bp, hours }) =>
-          ({ item_type, article_id, text, quantity: Number(quantity) || 0, spare_quantity: Number(spare_quantity) || 0, unit_price, discount_bp, vat_rate_bp, hours: hours ?? null })),
+        items: items.map((it, idx) => [it, idx] as const).filter(([it]) => !it.is_component).map(([{ item_type, article_id, text, quantity, spare_quantity, unit_price, discount_bp, vat_rate_bp, hours }, idx]) =>
+          ({ item_type, article_id, text, quantity: Number(quantity) || 0, spare_quantity: Number(spare_quantity) || 0, unit_price, discount_bp, vat_rate_bp, hours: hours ?? null,
+            options: items.slice(idx + 1, blockEnd(items, idx)).filter((c) => c.component_kind === 'optional' && (c.depth ?? 1) === 1 && c.article_id)
+              .map((c) => ({ article_id: c.article_id as number, quantity: c.per ?? 1 })) })),
       }
       const r = isNew ? await api('/orders', { body }) : await api(`/orders/${id}`, { method: 'PUT', body })
       setMsg('Gespeichert')
@@ -234,7 +329,9 @@ export default function OrderMask() {
         <p>{o.title}{o.venue ? ` · ${o.venue}` : ''}<br />Zeitraum: {new Date(o.start_at).toLocaleString('de-CH')} bis {new Date(o.end_at).toLocaleString('de-CH')}</p>
         <table>
           <thead><tr><th>Pos</th><th>Bezeichnung</th><th className="num">Anz.</th><th className="num">Faktor</th><th className="num">Preis</th><th className="num">Gesamt CHF</th></tr></thead>
-          <tbody>{items.map((it, i) => it.is_component ? null : (
+          <tbody>{items.map((it, i) => it.is_component ? (it.hide_print ? null : (
+            <tr key={i} style={{ color: '#555', fontSize: 12 }}><td></td><td className="wrap" style={{ paddingLeft: 6 + 12 * (it.depth ?? 1) }}>{it.quantity} × {it.text}</td><td colSpan={4}></td></tr>
+          )) : (
             <tr key={i} style={{ fontWeight: it.item_type === 'chapter' ? 700 : 400 }}>
               <td>{nums[i]}</td><td className="wrap">{it.text}</td>
               <td className="num">{PRICED.includes(it.item_type) ? it.quantity : ''}</td>
@@ -282,6 +379,8 @@ export default function OrderMask() {
             Kategorie: {customer.kind === 'prospect' ? 'Interessent' : 'Kunde'} · Rabatt: {(customer.discount_bp ?? 0) / 100}% · Zahlungsziel {customer.payment_days} T.
             {customer.billing_mode === 'monthly' && <><br /><b>Monatsabrechnung</b></>}
           </div>}
+          {customer && customer.credit_rating && customer.credit_rating !== 'ok' && <div className="popupinfo">Bonität: {{ check: 'bitte prüfen', prepay: 'nur gegen Vorauskasse', blocked: 'gesperrt' }[customer.credit_rating as string]}</div>}
+          {customer?.popup_info && <div className="popupinfo">{customer.popup_info}</div>}
           <div className="sect">Veranstaltung</div>
           <textarea rows={2} style={{ width: '100%' }} value={o.title ?? ''} onChange={(e) => set('title')(e.target.value)} />
           <div className="form2" style={{ marginTop: 4 }}>
@@ -346,6 +445,20 @@ export default function OrderMask() {
                   setO({ ...o, location_id: l?.id ?? null, venue: l ? customerName(l) : o.venue, delivery_address: l ? [customerName(l), l.street, `${l.zip ?? ''} ${l.city ?? ''}`].filter(Boolean).join('\n') : o.delivery_address })
                 }}><option value="">– Eventlocation wählen –</option>{locations.map((l) => <option key={l.id} value={l.id}>{customerName(l)}</option>)}</select>
                 <textarea rows={4} style={{ width: '100%' }} value={o.delivery_address ?? ''} onChange={(e) => set('delivery_address')(e.target.value)} />
+                {(() => {
+                  const l = locations.find((x) => x.id === o.location_id)
+                  if (!l) return null
+                  return <div className="kunde"><div className="info">
+                    {l.smoke_ban && <div className="popupinfo">Rauch-/Nebelverbot in dieser Location</div>}
+                    {l.popup_info && <div className="popupinfo">{l.popup_info}</div>}
+                    {l.access_info && <div><b>Zufahrt:</b> {l.access_info}</div>}
+                    {l.loading_info && <div><b>Tragwege:</b> {l.loading_info}</div>}
+                    {l.power_info && <div><b>Strom:</b> {l.power_info}</div>}
+                    {l.house_rules && <div><b>Hausordnung:</b> {l.house_rules}</div>}
+                    {l.venue_manager && <div><b>Hausdienst:</b> {l.venue_manager} {l.venue_manager_phone}</div>}
+                    {' '}<a href={`/adressen/${l.id}`} onClick={(e) => { e.preventDefault(); nav(`/adressen/${l.id}`) }}>Location öffnen</a>
+                  </div></div>
+                })()}
               </div>
               <div>
                 <div className="sect">Abholadresse</div>
@@ -382,6 +495,7 @@ export default function OrderMask() {
           <button onClick={() => addItem('heading')}><Heading size={14} /> Überschrift</button>
           <button onClick={() => addItem('subtotal')}><Sigma size={14} /> Zwischensumme</button>
           <button onClick={() => addItem('chapter')}><BookMarked size={14} /> Kapitel</button>
+          <button onClick={bundleOptionsForCur} disabled={cur == null || !items[cur]?.article_id || !!items[cur]?.is_component} title="Optionales Material, optionale Artikel und Alternativen wählen"><PackageOpen size={14} /> Bundle-Optionen</button>
           <button onClick={removeCur} disabled={cur == null}><Trash2 size={14} /> löschen</button>
           <label className="check" style={{ color: '#fff', marginLeft: 8 }}><input type="checkbox" checked={insert} onChange={(e) => setInsert(e.target.checked)} /> Einfügen</label>
           <span style={{ flex: 1 }} />
@@ -411,14 +525,14 @@ export default function OrderMask() {
                 return (
                   <tr key={i} className={cls} onClick={() => setCur(i)}>
                     <td>{nums[i]}</td>
-                    <td>{it.is_component ? '↳ Material' : itemTypeLabel[it.item_type]}</td>
+                    <td>{it.is_component ? (it.component_kind === 'optional' ? '↳ opt. Material' : '↳ Material') : <>{itemTypeLabel[it.item_type]}{it.bundle_type === 'virtual' ? ' · Set' : ''}{it.has_options ? <span className="muted" title="hat Optionen/Alternativen"> ⊕</span> : ''}</>}</td>
                     <td>{STRUCT.includes(it.item_type) || it.is_component ? (it.article_number ?? '') :
                       <input list="artlist" disabled={locked} defaultValue={it.article_number ?? ''} key={`${i}-${it.article_id}`} style={{ width: 80 }}
                         onBlur={(e) => e.target.value && e.target.value !== it.article_number && pickArticle(i, e.target.value)}
                         onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur() }} />}</td>
-                    <td className="num">{priced ? (it.is_component ? it.quantity : <input className="num" style={{ width: 50 }} disabled={locked} value={it.quantity} onChange={(e) => setItem(i, { quantity: Number(e.target.value) || 0 })} />) : ''}</td>
+                    <td className="num">{priced ? (it.is_component ? it.quantity : <input className="num" style={{ width: 50 }} disabled={locked} value={it.quantity} onChange={(e) => setItems(scaleBlock(items, i, Number(e.target.value) || 0))} />) : ''}</td>
                     <td className="num">{it.item_type === 'rental' && !it.is_component ? <input className="num" style={{ width: 40 }} disabled={locked} value={it.spare_quantity || ''} onChange={(e) => setItem(i, { spare_quantity: Number(e.target.value) || 0 })} /> : ''}</td>
-                    <td>{it.is_component ? it.text : <input list={priced && !it.article_id ? 'artlist' : undefined} disabled={locked} value={it.text}
+                    <td>{it.is_component ? <span style={{ paddingLeft: 12 * ((it.depth ?? 1) - 1) }}>{it.text}{it.hide_print ? <span className="muted" title="wird nicht gedruckt"> (intern)</span> : ''}</span> : <input list={priced && !it.article_id ? 'artlist' : undefined} disabled={locked} value={it.text}
                       onChange={(e) => setItem(i, { text: e.target.value })} onBlur={(e) => priced && !it.article_id && pickArticle(i, e.target.value)} />}</td>
                     <td className="num">{it.item_type === 'rental' && !it.is_component ? factorFor(it.article_id).toFixed(2) : priced && !it.is_component ? '1.00' : ''}</td>
                     <td className="num">{it.item_type === 'rental' && !it.is_component ? eventDays : ''}</td>
@@ -465,6 +579,45 @@ export default function OrderMask() {
         {!locked && <button disabled={!o.customer_id} onClick={() => save()}>Zwischenspeichern</button>}
         {!locked && <button className="primary" disabled={!o.customer_id} onClick={() => save({ close: true })}>Sichern</button>}
       </div>
+      {bundleDlg && <div className="modalback" onClick={() => setBundleDlg(null)}>
+        <div className="win dialog" style={{ width: 640, margin: '60px auto' }} onClick={(e) => e.stopPropagation()}>
+          <div className="wintitle">Bundle-Optionen: {bundleDlg.art.number} {bundleDlg.art.name}</div>
+          <div className="winbody">
+            {bundleDlg.art.components.some((k: any) => k.kind === 'fixed') && <>
+              <div className="sect">Enthält (festes Material)</div>
+              <div className="muted" style={{ fontSize: 12 }}>{bundleDlg.art.components.filter((k: any) => k.kind === 'fixed').map((k: any) => `${k.quantity} × ${k.name}`).join(' · ')}</div>
+            </>}
+            {([['optional', 'Optionales Material (ohne Preis, wird mitgebucht)', 'opt'], ['accessory', 'Optionale Artikel (eigene Position mit Preis)', 'acc']] as const).map(([kind, title, key]) =>
+              bundleDlg.art.components.some((k: any) => k.kind === kind) && <div key={kind}>
+                <div className="sect">{title}</div>
+                <table><thead><tr><th style={{ width: 30 }}></th><th>Artikel</th><th className="num">{key === 'opt' ? 'Anzahl je Stück' : 'Anzahl'}</th><th className="num">Preis/Tag</th></tr></thead>
+                  <tbody>{bundleDlg.art.components.filter((k: any) => k.kind === kind).map((k: any) => {
+                    const q = bundleDlg[key][k.component_id] ?? 0
+                    const setQ = (v: number) => setBundleDlg({ ...bundleDlg, [key]: { ...bundleDlg[key], [k.component_id]: v } })
+                    return (
+                      <tr key={k.component_id}>
+                        <td><input type="checkbox" checked={q > 0} onChange={(e) => setQ(e.target.checked ? (key === 'opt' ? k.quantity : k.quantity * (items[bundleDlg.i]?.quantity || 1)) : 0)} /></td>
+                        <td>{k.number} · {k.name}{k.note ? <span className="muted"> – {k.note}</span> : ''}</td>
+                        <td className="num"><input className="num" style={{ width: 60 }} value={q || ''} onChange={(e) => setQ(Number(e.target.value) || 0)} /></td>
+                        <td className="num">{key === 'opt' ? 'inkl.' : chf(k.day_price)}</td>
+                      </tr>)
+                  })}</tbody></table>
+              </div>)}
+            {bundleDlg.art.components.some((k: any) => k.kind === 'alternative') && <>
+              <div className="sect">Alternative statt {bundleDlg.art.name}</div>
+              <label className="radio"><input type="radio" checked={bundleDlg.alt == null} onChange={() => setBundleDlg({ ...bundleDlg, alt: null })} /> <span>{bundleDlg.art.name} behalten</span></label>
+              {bundleDlg.art.components.filter((k: any) => k.kind === 'alternative').map((k: any) => (
+                <label key={k.component_id} className="radio"><input type="radio" checked={bundleDlg.alt === k.component_id} onChange={() => setBundleDlg({ ...bundleDlg, alt: k.component_id })} />
+                  <span>{k.number} · {k.name} <span className="muted">CHF {chf(k.day_price)} / Tag{k.note ? ` – ${k.note}` : ''}</span></span></label>
+              ))}
+            </>}
+            <div className="btnrow">
+              <button onClick={() => setBundleDlg(null)}>Abbrechen</button>
+              <button className="primary" onClick={confirmBundle}>Übernehmen</button>
+            </div>
+          </div>
+        </div>
+      </div>}
     </Win>
   )
 }

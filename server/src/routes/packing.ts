@@ -20,7 +20,7 @@ async function packingSummary(c: PoolClient | typeof pool, noteId: number) {
             coalesce(m.qty_out,0) AS out, coalesce(m.qty_in,0) AS "in"
      FROM articles a JOIN (SELECT article_id FROM soll UNION SELECT article_id FROM moves) x ON x.article_id=a.id
      LEFT JOIN soll s ON s.article_id=a.id LEFT JOIN moves m ON m.article_id=a.id
-     WHERE a.kind <> 'service'
+     WHERE a.kind <> 'service' AND a.bundle_type <> 'virtual'
      ORDER BY a.name`, [noteId])).rows;
 }
 

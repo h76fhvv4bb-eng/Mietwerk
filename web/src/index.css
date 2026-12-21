@@ -219,3 +219,27 @@ h1 { font-size: 16px; margin: 0 0 8px; } h2 { font-size: 14px; margin: 12px 0 6p
 @media (max-width: 800px) { .cols2 { grid-template-columns: 1fr; } }
 .form2 select, .form2 input, .form2 textarea { min-width: 0; max-width: 100%; }
 .tabbody .btnrow { justify-content: flex-start; padding: 2px 0; flex-wrap: wrap; }
+
+/* Fenster verschieben und Grösse ändern */
+.win { position: relative; }
+.wintitle { cursor: move; user-select: none; touch-action: none; gap: 4px; }
+.winbtn { border: 1px solid #b9a3b0; background: #fff8fc; color: #555; padding: 1px 5px; border-radius: 3px; display: flex; }
+.winbtn:hover { color: var(--accent); }
+.win.sized { display: flex; flex-direction: column; }
+.win.sized .winbody { flex: 1; overflow: auto; min-height: 0; }
+.win.sized .tablewrap { max-height: none; }
+.win.max { position: fixed; inset: 30px 4px 4px 4px; z-index: 20; max-width: none; display: flex; flex-direction: column; margin: 0; }
+.win.max .winbody { flex: 1; overflow: auto; min-height: 0; }
+.win.max .wintitle { cursor: default; }
+.grip-e, .grip-s, .grip-se { position: absolute; touch-action: none; z-index: 3; }
+.grip-e { top: 0; right: -3px; width: 7px; height: 100%; cursor: ew-resize; }
+.grip-s { left: 0; bottom: -3px; height: 7px; width: 100%; cursor: ns-resize; }
+.grip-se { right: 0; bottom: 0; width: 14px; height: 14px; cursor: nwse-resize;
+  background: linear-gradient(135deg, transparent 50%, #9aa3ab 50%, #9aa3ab 60%, transparent 60%, transparent 72%, #9aa3ab 72%, #9aa3ab 82%, transparent 82%); }
+.win.dialog .wintitle { cursor: default; }
+p.hint { margin: 0 0 4px; font-size: 12px; }
+label.radio { display: flex; gap: 6px; align-items: flex-start; margin-bottom: 6px; font-size: 12px; }
+label.radio input { margin-top: 2px; }
+table.mtable td input { width: 80px; }
+.popupinfo { background: #fff4d6; border: 1px solid #e8c36a; color: #6b4a00; padding: 3px 6px; margin: 4px 0; font-size: 12px; white-space: pre-wrap; }
+.modalback { position: fixed; inset: 0; background: rgba(40, 44, 48, .35); z-index: 50; overflow: auto; }

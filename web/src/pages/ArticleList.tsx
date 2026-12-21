@@ -1,8 +1,15 @@
 import { useEffect, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { PackagePlus, FolderOpen, FolderPlus, Search, Printer } from 'lucide-react'
 import { api, chf } from '../api'
 import Win from '../components/Win'
+
+/** Kurzzeichen für Bundles wie im Dispo-Dialog: B, V, oM, oA, Alt */
+export function bundleMarks(a: { bundle_type?: string; component_kinds?: string | null }) {
+  const k = (a.component_kinds ?? '').split(',')
+  return [a.bundle_type === 'virtual' ? 'V' : k.includes('fixed') || a.bundle_type === 'bundle' ? 'B' : '', k.includes('optional') ? 'oM' : '',
+    k.includes('accessory') ? 'oA' : '', k.includes('alternative') ? 'Alt' : ''].filter(Boolean).join(' ')
+}
 
 /** Artikelliste mit Warengruppenbaum links */
 export default function ArticleList() {
@@ -12,13 +19,16 @@ export default function ArticleList() {
   const [rows, setRows] = useState<any[]>([])
   const [sel, setSel] = useState<number | null>(null)
   const [inactive, setInactive] = useState(false)
+  const [sp] = useSearchParams()
+  const [bundle, setBundle] = useState(sp.get('bundle') ?? '')
+  useEffect(() => setBundle(sp.get('bundle') ?? ''), [sp])
   const nav = useNavigate()
   const loadCats = () => api('/categories').then(setCats)
   useEffect(() => { loadCats() }, [])
   useEffect(() => {
-    const t = setTimeout(() => api(`/articles?q=${encodeURIComponent(q)}${cat ? `&category_id=${cat}` : ''}`).then(setRows), 150)
+    const t = setTimeout(() => api(`/articles?q=${encodeURIComponent(q)}${cat ? `&category_id=${cat}` : ''}${bundle && bundle !== 'material' ? `&bundle=${bundle}` : ''}`).then(setRows), 150)
     return () => clearTimeout(t)
-  }, [q, cat])
+  }, [q, cat, bundle])
 
   async function newCat() {
     const name = prompt('Name der neuen Warengruppe')
@@ -31,7 +41,7 @@ export default function ArticleList() {
       {renderTree(c.id, depth + 1)}
     </div>
   ))
-  const shown = rows.filter((a) => inactive || a.active)
+  const shown = rows.filter((a) => (inactive || a.active) && (bundle !== 'material' || a.only_as_material || a.used_as_material))
 
   return (
     <Win title="Artikelliste" wide>
@@ -41,6 +51,10 @@ export default function ArticleList() {
         <button className="ibtn" title="Warengruppe anlegen" onClick={newCat}><FolderPlus size={22} /></button>
         <button className="ibtn" title="Artikelsuche" onClick={() => nav('/artikelsuche')}><Search size={22} /></button>
         <div className="filterchecks"><label><input type="checkbox" checked={inactive} onChange={(e) => setInactive(e.target.checked)} />inaktive zeigen</label></div>
+        <select value={bundle} onChange={(e) => setBundle(e.target.value)} title="Bundle-Filter">
+          <option value="">alle Artikel</option><option value="any">nur Bundles (mit Material)</option><option value="bundle">Bundle-Hauptartikel</option>
+          <option value="virtual">virtuelle Bundles</option><option value="material">nur Material</option>
+        </select>
         <div className="search"><input placeholder="Überall (Name, Nr., Inv.-Nr., Serien-Nr., EAN)" value={q} onChange={(e) => setQ(e.target.value)} style={{ width: 300 }} /></div>
         <span className="spacer" />
         <button className="ibtn" title="Drucken" onClick={() => print()}><Printer size={22} /></button>
@@ -54,7 +68,7 @@ export default function ArticleList() {
         </div>
         <div className="tablewrap">
           <table>
-            <thead><tr><th>Art-Nr</th><th>Inv-Nr</th><th className="num" title="Mietbestand">Bestand M</th><th className="num" title="Verkaufsbestand">Bestand V</th><th>Name</th><th>Warengruppe</th><th className="num">Preis M</th><th className="num">Preis V</th></tr></thead>
+            <thead><tr><th>Art-Nr</th><th>Inv-Nr</th><th className="num" title="Mietbestand">Bestand M</th><th className="num" title="Verkaufsbestand">Bestand V</th><th>Name</th><th title="B = Bundle mit Material, V = virtuelles Bundle, oM = optionales Material, oA = optionale Artikel, Alt = Alternativen">Bundle</th><th>Warengruppe</th><th className="num">Preis M</th><th className="num">Preis V</th></tr></thead>
             <tbody>
               {shown.map((a) => (
                 <tr key={a.id} className={sel === a.id ? 'click sel' : 'click'} style={{ opacity: a.active ? 1 : 0.5 }}
@@ -64,12 +78,13 @@ export default function ArticleList() {
                   <td className="num">{a.is_rental ? (a.tracking === 'bulk' ? a.bulk_quantity : a.device_count) : ''}</td>
                   <td className="num">{a.is_sale ? a.sale_stock : ''}</td>
                   <td>{a.name}</td>
+                  <td className="muted">{bundleMarks(a)}</td>
                   <td>{a.category}</td>
                   <td className="num">{a.is_rental ? chf(a.day_price) : ''}</td>
                   <td className="num">{a.is_sale ? chf(a.sale_price) : ''}</td>
                 </tr>
               ))}
-              {shown.length === 0 && <tr><td colSpan={8} className="muted">Keine Artikel gefunden.</td></tr>}
+              {shown.length === 0 && <tr><td colSpan={9} className="muted">Keine Artikel gefunden.</td></tr>}
             </tbody>
           </table>
         </div>
