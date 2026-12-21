@@ -10,6 +10,7 @@ import { SessionContext } from './session'
 import Login from './pages/Login'
 import AddressList from './pages/AddressList'
 import AddressMask from './pages/AddressMask'
+import ContactList from './pages/ContactList'
 import ArticleList from './pages/ArticleList'
 import ArticleMask from './pages/ArticleMask'
 import ArticleSearch from './pages/ArticleSearch'
@@ -31,7 +32,8 @@ const menus: [string, Entry[]][] = [
   ['Datei', [['/einstellungen', 'Einstellungen (Benutzer, Mandanten, Staffeln)'], null, ['#mandant', 'Mandantenwechsel'], ['#logout', 'Abmelden']]],
   ['Stammdaten', [
     ['/adressen?art=customer', 'Adressliste'], ['/adressen/neu', 'Adresse anlegen'], ['/adressen?art=supplier', 'Lieferanten'], ['/adressen?art=location', 'Eventlocationliste'], ['/adressen?art=billing', 'Rechnungsadressen'],
-    null, ['/artikel', 'Artikelliste'], ['/artikel/neu', 'Artikel anlegen'], ['/artikelsuche', 'Artikelsuche'],
+    ['/ansprechpartner', 'Ansprechpartnerliste'], ['/adressen?art=employee', 'Mitarbeiter'],
+    null, ['/artikel', 'Artikelliste'], ['/artikel/neu', 'Artikel anlegen'], ['/artikel/neu?bundle=virtual', 'Virtuelles Bundle (Set) anlegen'], ['/artikel?bundle=any', 'Bundle-Liste'], ['/artikelsuche', 'Artikelsuche'],
   ]],
   ['Auftrag', [
     ['/auftraege/neu', 'Mietangebot anlegen'], null, ['/auftraege?typ=AN', 'Angebotsliste'], ['/auftraege?typ=AU', 'Auftragsliste'], ['/auftraege', 'Alle Vorgänge'],
@@ -125,6 +127,7 @@ export default function App() {
             <Route path="/rueckkehrer" element={<Returns />} />
             <Route path="/adressen" element={<AddressList />} />
             <Route path="/adressen/:id" element={<AddressMask />} />
+            <Route path="/ansprechpartner" element={<ContactList />} />
             <Route path="/artikel" element={<ArticleList />} />
             <Route path="/artikel/:id" element={<ArticleMask />} />
             <Route path="/artikelsuche" element={<ArticleSearch />} />

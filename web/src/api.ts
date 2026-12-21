@@ -33,7 +33,7 @@ export const invoiceKind: Record<string, string> = {
 }
 
 export const addressKind: Record<string, string> = {
-  customer: 'Kunde', prospect: 'Interessent', supplier: 'Lieferant', location: 'Location', billing: 'Rechnungsadresse',
+  customer: 'Kunde', prospect: 'Interessent', supplier: 'Lieferant', location: 'Location', billing: 'Rechnungsadresse', employee: 'Mitarbeiter',
 }
 export const deviceStatus: Record<string, string> = {
   available: 'Im Lager', out: 'Ausgegeben', repair: 'Werkstatt', lost: 'Verloren', retired: 'Ausgesondert',
